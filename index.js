@@ -509,8 +509,8 @@ class VOIP{
         }
 
         {
-            let callee_endpoint = this.Router.route(root_invite_headers.To.contact.username);
-            let caller_endpoint = this.Router.route(root_invite_headers.From.contact.username);
+            let callee_endpoint = this.Router.route(root_invite_headers.To.contact.username, { allow_forwards: true });
+            let caller_endpoint = this.Router.route(root_invite_headers.From.contact.username, { allow_forwards: false });
             if(callee_endpoint && callee_endpoint.endpoint && caller_endpoint && caller_endpoint.endpoint){
                 const _call_id = root_invite_headers['Call-ID'];
                 this.pending_invites[_call_id] = {

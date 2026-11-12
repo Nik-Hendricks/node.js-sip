@@ -42,6 +42,47 @@ test('router strips endpoint type prefix', () => {
   assert.ok(r && r.endpoint && r.endpoint.name === 'trunk1');
 });
 
+test('router follows forward_to chain to the final route', () => {
+  const Router = new SIP.Router({ context: {} });
+  const mgr = { items: { a: { id: 'a' }, b: { id: 'b' }, c: { id: 'c' } } };
+  Router.addEndpointType({ type: 't', manager: mgr, behavior: () => {} });
+  Router.addRoute({ name: 'a', type: 't', match: '^a$', endpoint: 'a', forward_to: 'b' });
+  Router.addRoute({ name: 'b', type: 't', match: '^b$', endpoint: 'b', forward_to: 'c' });
+  Router.addRoute({ name: 'c', type: 't', match: '^c$', endpoint: 'c' });
+  const r = Router.route('a');
+  assert.ok(r && r.name === 'c');
+  assert.ok(r.endpoint && r.endpoint.id === 'c');
+  assert.strictEqual(r.forwarded, true);
+});
+
+test('router does not follow forward chain when allow_forwards is false', () => {
+  const Router = new SIP.Router({ context: {} });
+  const mgr = { items: { a: { id: 'a' } } };
+  Router.addEndpointType({ type: 't', manager: mgr, behavior: () => {} });
+  Router.addRoute({ name: 'a', type: 't', match: '^a$', endpoint: 'a', forward_to: 'unknown' });
+  const r = Router.route('a', { allow_forwards: false });
+  assert.ok(r && r.name === 'a');
+  assert.strictEqual(r.forwarded, undefined);
+});
+
+test('router terminates a circular forward chain', () => {
+  const Router = new SIP.Router({ context: {} });
+  const mgr = { items: { a: { id: 'a' }, b: { id: 'b' } } };
+  Router.addEndpointType({ type: 't', manager: mgr, behavior: () => {} });
+  Router.addRoute({ name: 'a', type: 't', match: '^a$', endpoint: 'a', forward_to: 'b' });
+  Router.addRoute({ name: 'b', type: 't', match: '^b$', endpoint: 'b', forward_to: 'a' });
+  const r = Router.route('a');
+  assert.ok(r && (r.name === 'a' || r.name === 'b'));
+});
+
+test('router returns null when a forward target cannot be resolved', () => {
+  const Router = new SIP.Router({ context: {} });
+  const mgr = { items: { a: { id: 'a' } } };
+  Router.addEndpointType({ type: 't', manager: mgr, behavior: () => {} });
+  Router.addRoute({ name: 'a', type: 't', match: '^a$', endpoint: 'a', forward_to: 'nope' });
+  assert.strictEqual(Router.route('a'), null);
+});
+
 test('contact expires parsed', () => {
   const h = SIP.Parser.ParseHeaders({ Contact: '<sip:user@1.2.3.4:5060>;expires=3600' });
   assert.strictEqual(h.Contact.expires, 3600);
