@@ -121,7 +121,7 @@ SIP_LOCAL_PORT=0
 - SIP authentication and digest handling are basic.
 - TCP, TLS, STUN/TURN, ICE, SRTP, video, and full B2BUA media bridging are not implemented.
 - The IVR environment example does not maintain multiple concurrent calls.
-- Registration retry handling may still require more work for strict or changing proxy nonce sequences.
+- Registration auth tracks issued nonces: a registrar re-issuing an already-rejected nonce fails fast, and consecutive `stale=TRUE` challenges are capped (3). The INVITE-side retry path may still require more work for strict or changing proxy nonce sequences.
 
 ## Architecture
 

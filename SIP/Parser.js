@@ -11,8 +11,8 @@ const HeaderParser = {
             "Via": {uri: HeaderParser.URI, branch: HeaderParser.branchId},
             "v":{uri: HeaderParser.URI, branch: HeaderParser.branchId},
             "CSeq": {count: HeaderParser.Cseq, method: HeaderParser.Cseq},
-            "WWW-Authenticate": {realm: HeaderParser.Realm, nonce: HeaderParser.Nonce, algorithm: HeaderParser.Algorithm, qop: HeaderParser.Qop},
-            "Proxy-Authenticate": {realm: HeaderParser.Realm, nonce: HeaderParser.Nonce, algorithm: HeaderParser.Algorithm, qop: HeaderParser.Qop},
+            "WWW-Authenticate": {realm: HeaderParser.Realm, nonce: HeaderParser.Nonce, algorithm: HeaderParser.Algorithm, qop: HeaderParser.Qop, stale: HeaderParser.Stale},
+            "Proxy-Authenticate": {realm: HeaderParser.Realm, nonce: HeaderParser.Nonce, algorithm: HeaderParser.Algorithm, qop: HeaderParser.Qop, stale: HeaderParser.Stale},
             "Authorization": {realm: HeaderParser.Realm, username: HeaderParser.Username, algorithm: HeaderParser.Algorithm, nonce: HeaderParser.Nonce, response: HeaderParser.Response, nc: HeaderParser.NC, cnonce: HeaderParser.CNonce, qop: HeaderParser.Qop},
             "Supported": HeaderParser.SpaceSeparated,
             "Allow-Events": HeaderParser.SpaceSeparated,
@@ -124,6 +124,10 @@ const HeaderParser = {
 
     Nonce:(str) => {
         return HeaderParser.FindKey(str, "nonce");
+    },
+
+    Stale:(str) => {
+        return HeaderParser.FindKey(str, "stale");
     },
 
     Tag:(str) => {
