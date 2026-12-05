@@ -735,6 +735,13 @@ class VOIP{
 
         var try_count = 0;
         const max_retries = this.max_retries || 10;
+        // RFC 3261/7616 nonce handling: track issued nonces so that a registrar re-issuing a
+        // nonce it already rejected (digest auth failure) fails fast with the real response
+        // instead of burning the whole retry budget, and cap consecutive stale=TRUE challenges
+        // separately so nonce churn doesn't exhaust the normal challenge-retry allowance.
+        const seen_nonces = new Set();
+        let stale_retries = 0;
+        const max_stale_retries = 3;
 
         const fail = (message) => {
             console.log('REGISTER_FAILED', message && message.statusText);
@@ -762,11 +769,19 @@ class VOIP{
             }, expires * 1000);
         };
 
-        const sendAttempt = (challenge_data, proxy_auth) => {
-            try_count++;
-            if(try_count > max_retries + 1){
-                fail({statusCode:408, statusText:'Request Timeout (max retries)'});
-                return;
+        const sendAttempt = (challenge_data, proxy_auth, is_stale_retry) => {
+            if(is_stale_retry){
+                stale_retries++;
+                if(stale_retries > max_stale_retries){
+                    fail({statusCode:408, statusText:'Request Timeout (stale nonce retries exhausted)'});
+                    return;
+                }
+            } else {
+                try_count++;
+                if(try_count > max_retries + 1){
+                    fail({statusCode:408, statusText:'Request Timeout (max retries)'});
+                    return;
+                }
             }
 
             this.registration_cseq++;
@@ -802,7 +817,19 @@ class VOIP{
                         fail(response);
                         return;
                     }
-                    sendAttempt(challenge_data, new_proxy_auth);
+                    var nonce = challenge_data.nonce;
+                    var is_stale = String(challenge_data.stale).toLowerCase() === 'true';
+                    if(nonce){
+                        if(seen_nonces.has(nonce) && !is_stale){
+                            // The registrar re-issued a nonce it already rejected: the digest
+                            // credentials were refused, not merely rotated. Fail fast with the
+                            // real response instead of burning the retry budget.
+                            fail(response);
+                            return;
+                        }
+                        seen_nonces.add(nonce);
+                    }
+                    sendAttempt(challenge_data, new_proxy_auth, is_stale);
                     return;
                 }
                 if(response.statusCode === 403){
