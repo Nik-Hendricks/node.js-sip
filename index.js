@@ -15,6 +15,7 @@ class VOIP{
             type: props.transport.type || 'udp4',
             port: props.transport.port || Math.floor(Math.random() * 65535) + 1,
             ip: (props.transport && props.transport.ip) ? props.transport.ip : utils.getLocalIpAddress(),
+            tls: props.transport.tls,
         });
         this.SessionManager = new RTP.SessionManager();
         this.utils = utils;
@@ -199,6 +200,10 @@ class VOIP{
         this.ip = this.transport.ip;
         this.port = this.transport.port;
         this.max_retries = 20;
+        // Consecutive stale=TRUE challenge cap. Load-balanced providers (e.g. Callcentric)
+        // can bounce an authenticated retry a few times while nonce state converges,
+        // so the default is generous; override via props.max_stale_retries.
+        this.max_stale_retries = props.max_stale_retries || 10;
         this.registration_interval = 10;
         this.registration_cseq = 1;
 
@@ -832,7 +837,7 @@ class VOIP{
         // separately so nonce churn doesn't exhaust the normal challenge-retry allowance.
         const seen_nonces = new Set();
         let stale_retries = 0;
-        const max_stale_retries = 3;
+        const max_stale_retries = this.max_stale_retries;
 
         const fail = (message) => {
             console.log('REGISTER_FAILED', message && message.statusText);
@@ -961,7 +966,7 @@ class VOIP{
         // the normal challenge-retry allowance.
         const seen_nonces = new Set();
         let stale_retries = 0;
-        const max_stale_retries = 3;
+        const max_stale_retries = this.max_stale_retries;
         const armInviteTimer = () => {
             if (inviteTimer) clearTimeout(inviteTimer);
             inviteTimer = setTimeout(() => {

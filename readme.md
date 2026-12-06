@@ -6,7 +6,7 @@ Node.js SIP and RTP toolbox used for building a User Agent Client (UAC), a User 
 
 This workspace has been hardened for the available test flow:
 
-- `npm test` passes: 33 tests.
+- `npm test` passes: 36 tests.
 - Calls through the CallCentric provider work end-to-end. `examples/env_call_test.js` with `SIP_TARGET` set to your own registered number performs a provider self-loop test: register → digest auth → INVITE → the provider loops the call back → the library answers with 200 OK + ACK → two-way G.711 media flows (~50 packets/s each direction) → in-dialog BYE tears the call down.
 - Client-mode UAs can now answer provider-delivered INVITEs (`accept()`); requests are routed to the request handlers instead of being swallowed by outbound-call callback matching.
 - Route forwarding is supported: a route (for example a trunk route) can declare `forward_to` so incoming calls are handed to a specific user instead of being dialed out, with chained forwards, cycle protection, and a hop limit. See `examples/forward_trunk_to_user.js`.
@@ -119,9 +119,9 @@ SIP_LOCAL_PORT=0
 
 ## Known limitations
 
-- Transport supports UDP IPv4 and TCP (Content-Length framing, Via transport rewritten to TCP on outgoing messages).
+- Transport supports UDP IPv4, TCP, and TLS (Content-Length framing; Via transport rewritten to TCP/TLS on outgoing messages; TLS uses provided certs or auto-generates a self-signed one, and verifies the peer when a CA is configured).
 - SIP authentication and digest handling are basic.
-- TCP, TLS, STUN/TURN, ICE, SRTP, video, and full B2BUA media bridging are not implemented.
+- TLS, STUN/TURN, ICE, SRTP, video, and full B2BUA media bridging are not implemented.
 - Multiple concurrent calls are supported by the library (covered by `tests/concurrent.test.js`); `examples/concurrent_calls_test.js` places and maintains N external calls.
 - Registration and INVITE auth track issued nonces: a registrar/proxy re-issuing an already-rejected nonce fails fast, and consecutive `stale=TRUE` challenges are capped (3) on both paths.
 
