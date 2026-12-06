@@ -864,6 +864,13 @@ class VOIP{
         let inviteTimer = null;
         let retransmissionTimer = null;
         let completed = false;
+        // RFC 3261/7616 nonce handling (mirrors the REGISTER path): track issued nonces so a
+        // proxy/registrar re-issuing a nonce it already rejected fails fast, and cap
+        // consecutive stale=TRUE challenges separately so nonce churn doesn't exhaust
+        // the normal challenge-retry allowance.
+        const seen_nonces = new Set();
+        let stale_retries = 0;
+        const max_stale_retries = 3;
         const armInviteTimer = () => {
             if (inviteTimer) clearTimeout(inviteTimer);
             inviteTimer = setTimeout(() => {
@@ -918,6 +925,34 @@ class VOIP{
                     return;
                 }else if (response.statusCode == 401 || response.statusCode == 407) {
                     let challenge_data = (response.statusCode == 401) ? SIP.Parser.ParseHeaders(response.headers)['WWW-Authenticate'] : SIP.Parser.ParseHeaders(response.headers)['Proxy-Authenticate'];
+                    if(!challenge_data){
+                        clearInviteTimers();
+                        console.log('INVITE challenge missing from 401/407 response');
+                        props.client_callback({type:'CALL_FAILED', message: response});
+                        return;
+                    }
+                    let nonce = challenge_data.nonce;
+                    let is_stale = String(challenge_data.stale).toLowerCase() === 'true';
+                    if(nonce){
+                        if(seen_nonces.has(nonce) && !is_stale){
+                            // The far side re-issued a nonce it already rejected: the digest
+                            // credentials were refused, not merely rotated. Fail fast with the
+                            // real response instead of burning the retry budget.
+                            clearInviteTimers();
+                            props.client_callback({type:'CALL_FAILED', message: response});
+                            return;
+                        }
+                        seen_nonces.add(nonce);
+                    }
+                    if(is_stale){
+                        stale_retries++;
+                        if(stale_retries > max_stale_retries){
+                            clearInviteTimers();
+                            console.log('INVITE stale nonce retries exhausted');
+                            props.client_callback({type:'CALL_FAILED', message:{statusCode:408, statusText:'Request Timeout (stale nonce retries exhausted)'}});
+                            return;
+                        }
+                    }
                     armInviteTimer();
                     sendInvite(challenge_data, response.statusCode === 407);
                 }else{
