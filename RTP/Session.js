@@ -328,24 +328,47 @@ class Session{
         };
     }
     _parseTelephoneEventTypes(sdp){
-        this.telephone_event_payload_types.clear();
+        // Additive: providers may answer with a different telephone-event payload
+        // type than our offer negotiated, and providers may also change it mid-call
+        // (re-INVITE). Union everything we have ever seen so DTMF keeps working.
         if (typeof sdp !== 'string') return;
-        const lines = sdp.split('\n');
-        for (const line of lines) {
-            const listenMatch = line.match(/a=rtpmap:(\d+) telephone-event\//i);
-            if (listenMatch) this.telephone_event_payload_types.add(parseInt(listenMatch[1], 10));
+        const re = /a=rtpmap:(\d+)\s+telephone-event\//gi;
+        let m;
+        while ((m = re.exec(sdp)) !== null) {
+            this.telephone_event_payload_types.add(parseInt(m[1], 10));
         }
+    }
+
+    setRemoteSdp(new_sdp){
+        if (typeof new_sdp !== 'string' || !new_sdp.trim()) {
+            return this.update(this.sdp);
+        }
+        this._parseTelephoneEventTypes(new_sdp);
+        this._dtmf_sdp_cache = null;
+        return this.update(new_sdp);
     }
 
     _handleRtpPacket(msg, rinfo){
         if (!Buffer.isBuffer(msg) || msg.length < 16) return;
+        // Lazily absorb any telephone-event payload types the current remote SDP
+        // declares, so a direct `session.sdp = ...` assignment or a mid-call
+        // re-INVITE with a different PT still decodes.
+        if (this.sdp !== this._dtmf_sdp_cache) {
+            this._dtmf_sdp_cache = this.sdp;
+            this._parseTelephoneEventTypes(this.sdp);
+        }
         const pt = msg[1] & 0x7f;
         if (!this.telephone_event_payload_types.has(pt)) return;
 
-        const eventCode = msg[12];
-        const endBit = (msg[13] & 0x80) !== 0;
-        const volume = msg[13] & 0x3f;
-        const duration = (msg[14] << 8) | msg[15];
+        // RFC 3550 header: CC field adds 4 bytes of CSRC before the payload.
+        const cc = msg[0] & 0x0f;
+        const payloadOffset = 12 + cc * 4;
+        if (msg.length < payloadOffset + 4) return;
+
+        const eventCode = msg[payloadOffset];
+        const endBit = (msg[payloadOffset + 1] & 0x80) !== 0;
+        const volume = msg[payloadOffset + 1] & 0x3f;
+        const duration = (msg[payloadOffset + 2] << 8) | msg[payloadOffset + 3];
         const seq = (msg[2] << 8) | msg[3];
         const event = {
             type: 'DTMF',

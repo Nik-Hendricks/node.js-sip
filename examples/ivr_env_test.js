@@ -60,11 +60,11 @@ for (const key of required) {
 
 const PROMPTS = {
   main: path.join(__dirname, 'ivr_prompts', 'main.ulaw'),
-  1: path.join(__dirname, 'ivr_prompts', 'sales.ulaw'),
-  2: path.join(__dirname, 'ivr_prompts', 'support.ulaw'),
-  3: path.join(__dirname, 'ivr_prompts', 'billing.ulaw'),
-  4: path.join(__dirname, 'ivr_prompts', 'accounting.ulaw'),
-  '*': path.join(__dirname, 'ivr_prompts', 'help.ulaw'),
+  sales: path.join(__dirname, 'ivr_prompts', 'sales.ulaw'),
+  support: path.join(__dirname, 'ivr_prompts', 'support.ulaw'),
+  billing: path.join(__dirname, 'ivr_prompts', 'billing.ulaw'),
+  accounting: path.join(__dirname, 'ivr_prompts', 'accounting.ulaw'),
+  help: path.join(__dirname, 'ivr_prompts', 'help.ulaw'),
   invalid: path.join(__dirname, 'ivr_prompts', 'invalid.ulaw'),
 };
 
@@ -89,21 +89,96 @@ const rtpSession = (new RTP.SessionManager()).new_session({
     }
   },
 });
+
+function playPromptFor(stateName) {
+  // Play the prompt for a flow state when its ulaw file exists. Hangup route
+  // names (e.g. 'goodbye'/'timeout') have no file; stay silent then hang up.
+  const file = PROMPTS[stateName];
+  if (file && fs.existsSync(file)) {
+    rtpSession.setAudioFile(file);
+  }
+}
+
+// The IVR is driven by SIP.IvrFlow, a declarative state machine:
+//  main: 1-4 sub-menus, * help, 0 goodbye, silence -> re-prompt then hang up
+const ivr = new SIP.IvrFlow({
+  initial: 'main',
+  log: (kind, ctx) => console.log(JSON.stringify({ event: kind, ...ctx })),
+  states: {
+    main: {
+      prompt: 'main',
+      digits: {
+        '1': { state: 'sales' },
+        '2': { state: 'support' },
+        '3': { state: 'billing' },
+        '4': { state: 'accounting' },
+        '*': { state: 'help' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'invalid' },
+      },
+      timeout: { maxRetries: 1, giveUp: { hangup: 'timeout' } },
+    },
+    sales:      submenu(),
+    support:    submenu(),
+    billing:    submenu(),
+    accounting: submenu(),
+    help: {
+      prompt: 'help',
+      digits: {
+        '#': { state: 'main' },
+        '*': { state: 'main' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'invalid' },
+      },
+      timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+    },
+    invalid: {
+      prompt: 'invalid',
+      digits: {
+        '#': { state: 'main' },
+        '*': { state: 'main' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'main' },
+      },
+      timeout: { maxRetries: 0, giveUp: { state: 'main' } },
+    },
+  },
+  callbacks: {
+    play: (stateName) => {
+      console.log('IVR state:', stateName);
+      playPromptFor(stateName);
+    },
+    hangup: (route) => {
+      console.log('IVR requested hangup via route:', route);
+      hangup();
+    },
+    invalid: (state, digit) => {
+      console.log('IVR invalid digit in state', state + ':', String(digit));
+    },
+  },
+});
+
+function submenu() {
+  return {
+    prompt: null, // filled per-state below from its own key
+    digits: {
+      '#': { state: 'main' },
+      '*': { state: 'main' },
+      '0': { hangup: 'goodbye' },
+      default: { state: 'main' },
+    },
+    timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+  };
+}
+// Submenu prompts: each submenu state plays the prompt registered under its own name.
+for (const key of ['sales', 'support', 'billing', 'accounting']) {
+  ivr.states[key].prompt = key;
+}
+
 rtpSession.dtmf((event) => {
   if (!event || event.end !== true) return;
-  const digit = String(event.digit);
-  console.log('DTMF accepted:', digit);
-
-  if (digit === '0') {
-    console.log('Hangup requested by caller');
-    hangup();
-  } else if (digit === '*' || Object.prototype.hasOwnProperty.call(PROMPTS, digit)) {
-    const state = (digit === '*') ? 'main' : digit;
-    playState(state, digit);
-  } else {
-    console.log('No valid action for DTMF:', digit);
-    rtpSession.setAudioFile(PROMPTS.invalid);
-  }
+  console.log('DTMF accepted:', String(event.digit));
+  ivr.feed(event.digit);
 });
 
 rtpSession.start();
@@ -114,23 +189,6 @@ let answerTime = 0;
 let finished = false;
 let hangupTimer = null;
 let statsTimer = null;
-
-function playState(state, key) {
-  const prompt = PROMPTS[state] || PROMPTS.main;
-  audioState = state;
-  rtpSession.setAudioFile(prompt);
-  console.log('IVR state:', describeState(state), key ? '(pressed ' + key + ')' : '(main menu)');
-}
-
-function describeState(state) {
-  return {
-    '1': 'sales',
-    '2': 'support',
-    '3': 'billing',
-    '4': 'accounting',
-    '*': 'help',
-  }[state] || state;
-}
 
 function makeSdp() {
   return [
@@ -172,8 +230,11 @@ const client = new VOIP({
     const dialog = event.dialog;
     console.log('INCOMING CALL from ' + dialog.remote_username + ' — answering');
     if (dialog.remote_sdp && dialog.remote_sdp.indexOf('m=audio') !== -1) {
-      rtpSession.sdp = dialog.remote_sdp;
-      rtpSession.setAudioFile(PROMPTS.main);
+      // setRemoteSdp unions any telephone-event payload types the provider's
+      // SDP negotiates, so RFC 2833 DTMF decodes regardless of PT numbering.
+      rtpSession.setRemoteSdp(dialog.remote_sdp);
+      playPromptFor('main');
+      ivr.start();
       console.log('RTP repointed to caller media; playing main prompt');
     }
     statsTimer = setInterval(() => {
@@ -235,7 +296,9 @@ const client = new VOIP({
 
             if (response.message && response.message.body) {
               try {
-                rtpSession.update(response.message.body);
+                // Union the provider's answered telephone-event PTs into our DTMF
+                // decoder before repointing outbound media at them.
+                rtpSession.setRemoteSdp(response.message.body);
               } catch (e) {
                 console.error('Could not update remote media endpoint:', e && e.message ? e.message : e);
               }
@@ -272,8 +335,9 @@ const client = new VOIP({
 
 // The provider DNS-round-robins across edge servers that do not share auth or
 // dialog state; pin one edge for the whole run (same approach as env_call_test).
+// Set SIP_NO_PIN=1 to keep the hostname in Request-URI/To hosts (debugging).
 dns.lookup(cfg.server, (err, address) => {
-  if (!err && address && address !== cfg.server) {
+  if (!err && address && address !== cfg.server && process.env.SIP_NO_PIN !== '1') {
     console.log('Pinned provider ' + cfg.server + ' to ' + address + ' for consistent edge routing');
     cfg.server = address;
   }

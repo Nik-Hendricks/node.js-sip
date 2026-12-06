@@ -127,3 +127,44 @@ test('Session deduplicates repeated RFC2833 DTMF events', async () => {
   first.close();
   second.close();
 });
+
+test('Session decodes DTMF when remote SDP negotiates a different telephone-event PT', async () => {
+  // Regression: providers (e.g. Callcentric) answer outbound INVITEs with their
+  // own telephone-event payload type. DTMF must decode after setRemoteSdp().
+  const manager = new RTP.SessionManager();
+  const our_sdp = [
+    'v=0', 'o=z 0 1 IN IP4 127.0.0.1', 's=z', 'c=IN IP4 127.0.0.1', 't=0 0',
+    'm=audio 9999 RTP/AVP 0 101', 'a=rtpmap:0 PCMU/8000', 'a=rtpmap:101 telephone-event/8000',
+  ].join('\n');
+  const session = manager.new_session({ call_id: 'rtp-remote-pt-test', sdp: our_sdp, callback: () => {} });
+  const events = [];
+  session.dtmf((event) => events.push(event));
+  session.start();
+
+  // Provider answers with telephone-event at PT 121 and audio at PT 8.
+  const remote_sdp = [
+    'v=0', 'o=p 0 1 IN IP4 127.0.0.1', 's=p', 'c=IN IP4 127.0.0.1', 't=0 0',
+    'm=audio 20000 RTP/AVP 8 121', 'a=rtpmap:8 PCMA/8000', 'a=rtpmap:121 telephone-event/8000',
+  ].join('\n');
+  const result = session.setRemoteSdp(remote_sdp);
+  assert.ok(result && result.type === 'SESSION_UPDATED');
+
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const mk = (pt, ev) => Buffer.from([
+    0x80, pt, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x01,
+    ev, 0x8a, 0x00, 0xa0,
+  ]);
+  const socket = require('node:dgram').createSocket('udp4');
+  socket.send(mk(121, 11), session.listen_port, session.listen_ip, () => {}); // '#' at provider PT
+  socket.send(mk(101, 10), session.listen_port, session.listen_ip, () => {}); // '*' at our PT
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  const digits = events.map((e) => e.digit).sort();
+  assert.deepStrictEqual(digits, ['#', '*'], 'expected both PT 121 and PT 101 DTMF decoded, got ' + JSON.stringify(digits));
+
+  session.stop();
+  manager.remove_session('rtp-remote-pt-test');
+  socket.close();
+});
