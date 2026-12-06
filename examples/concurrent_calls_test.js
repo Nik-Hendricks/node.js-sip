@@ -236,6 +236,7 @@ function placeCall(index, target) {
     from_tag: SIP.Builder.generateTag(),
     branch: SIP.Builder.generateBranch(),
     body: makeSdp(call),
+    auto_ack: false,
     client_callback: (response) => {
       const statusCode = response && response.message && response.message.statusCode;
       const method = response && response.message && response.message.method;
@@ -254,12 +255,14 @@ function placeCall(index, target) {
           ip: (contact && contact.ip) || cfg.server,
           port: (contact && contact.port) || cfg.port,
         };
+        const to_uri = call.peerHeaders.To && call.peerHeaders.To.contact ? `sip:${call.peerHeaders.To.contact.username}@${call.peerHeaders.To.contact.ip}` : undefined;
         log(call, 'ANSWERED ' + call.peer.ip + ':' + call.peer.port);
 
         client.ack({
           to: target,
           ip: call.peer.ip,
           port: call.peer.port,
+          to_uri,
           from: cfg.username,
           to_tag: call.peerHeaders.To.tag,
           from_tag: call.peerHeaders.From.tag,

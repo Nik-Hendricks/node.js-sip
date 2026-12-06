@@ -24,7 +24,9 @@ const Builder = {
             protocol: 'SIP/2.0',
             headers: {
                 'Via': `SIP/2.0/UDP ${props.headers.Via.uri.ip}:${props.headers.Via.uri.port};branch=${props.headers.Via.branch || Builder.generateBranch()}`,
-                'To': `<sip:${props.headers.To.contact.username}@${props.headers.To.contact.ip}${props.headers.To.contact.port ? `:${props.headers.To.contact.port}` : ''}>${(props.headers.To.tag) ? `;tag=${props.headers.To.tag}` : ``}`,
+                'To': (props.headers.To && props.headers.To.raw !== undefined)
+                    ? props.headers.To.raw
+                    : `<sip:${props.headers.To.contact.username}@${props.headers.To.contact.ip}${props.headers.To.contact.port ? `:${props.headers.To.contact.port}` : ''}>${(props.headers.To.tag) ? `;tag=${props.headers.To.tag}` : ``}`,
                 'From': `<sip:${props.headers.From.contact.username}@${props.headers.From.contact.ip}${props.headers.From.contact.port ? `:${props.headers.From.contact.port}` : ''}>;tag=${props.headers.From.tag || Builder.generateTag()}`,
                 'Call-ID': props.headers['Call-ID'] || `1-${props.headers.From.contact.username}-1@${props.headers.From.contact.ip}-${props.headers.From.contact.port}${Math.floor(Math.random() * 100000000)}`,
                 'CSeq': `${props.headers.CSeq.count} ${props.headers.CSeq.method}`,

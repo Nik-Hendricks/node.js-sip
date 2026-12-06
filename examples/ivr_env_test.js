@@ -172,6 +172,7 @@ const client = new VOIP({
         from_tag: SIP.Builder.generateTag(),
         branch: SIP.Builder.generateBranch(),
         body: makeSdp(),
+        auto_ack: false,
         client_callback: (response) => {
           const statusCode = response && response.message && response.message.statusCode;
           const method = response && response.message && response.message.method;
@@ -189,11 +190,13 @@ const client = new VOIP({
             const contact = headers.Contact && headers.Contact.contact;
             const ip = (contact && contact.ip) || cfg.server;
             const port = (contact && contact.port) || cfg.port;
+            const to_uri = headers.To && headers.To.contact ? `sip:${headers.To.contact.username}@${headers.To.contact.ip}` : undefined;
 
             client.ack({
               to: cfg.target,
               ip,
               port,
+              to_uri,
               from: cfg.username,
               to_tag: headers.To.tag,
               from_tag: headers.From.tag,

@@ -538,9 +538,15 @@ class VOIP{
 
     ack(props){
         props = props || {};
+        // In-dialog ACK: the Via sent-by must be OUR transport address (not the
+        // remote target), and the To header must match the dialog's remote target.
+        // Callers can pass props.to_uri (the dialog's To URI, e.g. from the 200 OK)
+        // to get an exact match; otherwise the To URI is derived from props.to/ip.
         const headers = {
-            'Via': props.branch ? { uri: { ip: props.ip || this.transport.ip, port: props.port || this.transport.port }, branch: props.branch } : { uri: { ip: this.transport.ip, port: this.transport.port } },
-            'To': { contact: { username: props.to, ip: props.ip || this.transport.ip, port: props.port }, tag: props.to_tag },
+            'Via': { uri: { ip: this.transport.ip, port: this.transport.port }, branch: props.branch || SIP.Builder.generateBranch() },
+            'To': props.to_uri
+                ? { raw: props.to_tag ? `${props.to_uri};tag=${props.to_tag}` : props.to_uri }
+                : { contact: { username: props.to, ip: props.ip || this.transport.ip, port: props.port }, tag: props.to_tag },
             'From': { contact: { username: props.from, ip: this.transport.ip, port: this.transport.port }, tag: props.from_tag },
             'CSeq': { count: props.cseq || 1, method: 'ACK' },
             'Call-ID': props.callId,
@@ -552,6 +558,7 @@ class VOIP{
             headers: headers,
         });
         if(props.ip && props.port){
+            if(process.env.SIP_DEBUG_ACK) console.log('DEBUG ACK >>>\n' + SIP.Builder.Build(message));
             this.server_send(message, props.ip, props.port);
         }else{
             this.send(message);

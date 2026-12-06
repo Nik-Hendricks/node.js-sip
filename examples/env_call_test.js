@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 
 function loadDotEnv(file) {
   try {
@@ -99,11 +100,12 @@ rtpSession.dtmf((event) => {
 });
 
 
+function start_client(server_address){
 const client = new VOIP({
   type: 'client',
   username: cfg.username,
   register_password: cfg.password,
-  register_ip: cfg.server,
+  register_ip: server_address,
   register_port: cfg.port,
   auto_ack: false,
   transport: {
@@ -120,17 +122,27 @@ const client = new VOIP({
     setTimeout(() => {
       client.uac_init_call({
         to: cfg.target,
-        ip: cfg.server,
+        ip: server_address,
         port: cfg.port,
         username: cfg.username,
         callId,
         from_tag: SIP.Builder.generateTag(),
         branch: SIP.Builder.generateBranch(),
         body: makeSdp(callId),
+        auto_ack: false,
         client_callback: (response) => {
           const statusCode = response && response.message && response.message.statusCode;
           const method = response && response.message && response.message.method;
           console.log('Call event:', statusCode || method);
+
+          // Remote hung up: a BYE inside the dialog. The library auto-answers with
+          // 200 OK; here we treat it as a clean call completion.
+          if (response && (response.type === 'BYE' || method === 'BYE')) {
+            console.log('Call ended by remote (BYE received); inbound RTP packets:', rtpSession.received_packets);
+            if (hangupTimer) { clearTimeout(hangupTimer); hangupTimer = null; }
+            setTimeout(() => finish(0), 500);
+            return;
+          }
 
           if (statusCode === 200 && !acknowledged) {
             acknowledged = true;
@@ -138,17 +150,36 @@ const client = new VOIP({
             const contact = headers.Contact && headers.Contact.contact;
             const ip = (contact && contact.ip) || cfg.server;
             const port = (contact && contact.port) || cfg.port;
+            // Remote dialog URI: take it from the To header of the 200 OK, NOT from
+            // our own number. In-dialog requests (ACK/BYE) must carry the remote URI.
+            const remote_username = headers.To && headers.To.contact ? headers.To.contact.username : cfg.target;
+            const remote_host = headers.To && headers.To.contact ? headers.To.contact.ip : cfg.server;
+            const remote_uri = `sip:${remote_username}@${remote_host}`;
+            // Point the RTP session's outbound stream at the provider's media address
+            // from the 200 OK SDP; without this we never send audio and the far side
+            // tears the call down after its media timeout.
+            const remote_sdp = response.sdp || response.message.body;
+            if (typeof remote_sdp === 'string' && remote_sdp.indexOf('m=audio') !== -1) {
+                rtpSession.sdp = remote_sdp;
+                rtpSession.setAudioFile(rtpSession.audio_file); // restart outbound toward remote
+                console.log('RTP outbound repointed to remote media');
+            }
+            const to_uri = headers.To && headers.To.contact ? `sip:${headers.To.contact.username}@${headers.To.contact.ip}` : undefined;
+            // Pin in-dialog requests (ACK/BYE) to the same edge server that
+            // handled the INVITE; the provider's DNS LB does not share dialog
+            // state between edges, and per-send hostname resolution can land
+            // the ACK on a different edge that rejects it.
             client.ack({
               to: cfg.target,
-              ip,
-              port,
+              ip: server_address,
+              port: cfg.port,
+              to_uri,
               from: cfg.username,
               to_tag: headers.To.tag,
               from_tag: headers.From.tag,
-              branch: headers.Via.branch,
               callId,
               cseq: 1,
-              requestUri: 'sip:' + cfg.target + '@' + ip + ':' + port,
+              requestUri: remote_uri,
             });
             console.log('ACK sent to ' + ip + ':' + port);
 
@@ -156,7 +187,7 @@ const client = new VOIP({
               hangupTimer = setTimeout(() => {
                 const byeHeaders = {
                   'Via': { uri: { ip: cfg.localIp, port: client.transport.port }, branch: SIP.Builder.generateBranch() },
-                  'To': { contact: { username: cfg.target, ip, port }, tag: headers.To.tag },
+                  'To': { contact: { username: remote_username, ip: remote_host }, tag: headers.To.tag },
                   'From': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port }, tag: headers.From.tag },
                   'CSeq': { count: 2, method: 'BYE' },
                   'Call-ID': callId,
@@ -165,13 +196,15 @@ const client = new VOIP({
                 client.server_send(
                   SIP.Builder.SIPMessageObject({
                     method: 'BYE',
-                    requestUri: 'sip:' + cfg.target + '@' + ip + ':' + port,
+                    requestUri: remote_uri,
                     headers: byeHeaders,
                   }),
                   ip,
                   port
                 );
                 console.log('BYE sent');
+                // Give the far side a moment to acknowledge, then exit cleanly.
+                setTimeout(() => finish(0), 2000);
               }, cfg.hangupAfterMs);
             }
           }
@@ -184,6 +217,15 @@ const client = new VOIP({
     console.error('Registration failed:', event.message && event.message.statusCode, event.message && event.message.statusText);
     finish(1);
   }
+});
+}
+
+dns.lookup(cfg.server, (err, address) => {
+  const server_address = (!err && address) ? address : cfg.server;
+  if (server_address !== cfg.server) {
+    console.log('Pinned provider ' + cfg.server + ' to ' + server_address + ' for consistent edge routing');
+  }
+  start_client(server_address);
 });
 
 setTimeout(() => {
