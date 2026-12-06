@@ -1,28 +1,76 @@
 //Nik Hendricks 10/13/23
 //Nik Hendricks 1/19/25
-//TCP transport support added (RFC 3261 section 18: Content-Length framing,
-//Via transport rewritten to TCP on outgoing messages).
+//TCP and TLS transport support added (RFC 3261 section 18: Content-Length framing,
+//Via transport rewritten to TCP/TLS on outgoing messages).
 const dgram = require('dgram')
 const net = require('net')
+const tls = require('tls')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { execFileSync } = require('child_process')
 
 class Transports {
     constructor(props){
         this.type = props.type;
         this.port = props.port;
         this.ip = props.ip;
+        this._tls_props = props.tls || {};
         this.unique_debug_id = props.unique_debug_id || Math.floor(Math.random() * 100000000);
         this._message_handler = null;
         this._closed = false;
-        if(this._is_tcp()){
-            this._init_tcp();
+        if(this._is_stream()){
+            this._init_stream();
         } else {
             this._init_udp();
         }
     }
 
-    _is_tcp(){
+    _is_stream(){
         const t = String(this.type).toLowerCase();
-        return t === 'tcp' || t === 'tcp4' || t === 'tcp6';
+        return t.startsWith('tcp') || t === 'tls' || t === 'tls4';
+    }
+
+    _is_tls(){
+        const t = String(this.type).toLowerCase();
+        return t === 'tls' || t === 'tls4';
+    }
+
+    _stream_protocol(){
+        return this._is_tls() ? 'TLS' : 'TCP';
+    }
+
+    // Resolves TLS credentials: uses props.tls key/cert/ca (inline PEM or file
+    // paths) when provided, otherwise generates a self-signed certificate once
+    // via the openssl CLI so TLS works out of the box.
+    _tls_credentials(){
+        if(this._tls_creds) return this._tls_creds;
+        const p = this._tls_props;
+        const read = (value) => {
+            if(value === undefined || value === null) return undefined;
+            const str = String(value);
+            return str.includes('-----BEGIN') ? str : fs.readFileSync(str);
+        };
+        if(p.key || p.cert){
+            this._tls_creds = { key: read(p.key), cert: read(p.cert), ca: read(p.ca) };
+            return this._tls_creds;
+        }
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-js-sip-tls-'));
+        const keyPath = path.join(dir, 'key.pem');
+        const certPath = path.join(dir, 'cert.pem');
+        execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-keyout', keyPath, '-out', certPath, '-days', '365', '-nodes', '-subj', '/CN=node.js-sip'], { stdio: 'ignore' });
+        this._tls_creds = { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath), ca: read(p.ca) };
+        try { fs.unlinkSync(keyPath); fs.unlinkSync(certPath); fs.rmdirSync(dir); } catch (e) {}
+        return this._tls_creds;
+    }
+
+    // Whether to verify the peer certificate on outgoing connections. Verified
+    // only when a CA (or an explicit rejectUnauthorized) is configured.
+    _verify_peer(){
+        if(this._tls_props.rejectUnauthorized !== undefined){
+            return this._tls_props.rejectUnauthorized;
+        }
+        return !!this._tls_props.ca;
     }
 
     _init_udp(){
@@ -35,18 +83,23 @@ class Transports {
         });
     }
 
-    _init_tcp(){
+    _init_stream(){
         // Per-peer outgoing connections keyed by "ip:port".
         this._connections = new Map();
-        this._server = net.createServer((socket) => {
+        const on_connection = (socket) => {
             socket.on('error', (err) => {
-                console.error(`${this.unique_debug_id} TCP peer error:`, err && err.message ? err.message : err);
+                console.error(`${this.unique_debug_id} ${this._stream_protocol()} peer error:`, err && err.message ? err.message : err);
             });
             socket.on('close', () => this._forget(socket));
             this._track_socket(socket);
-        });
+        };
+        if(this._is_tls()){
+            this._server = tls.createServer(this._tls_credentials(), on_connection);
+        } else {
+            this._server = net.createServer(on_connection);
+        }
         this._server.on('error', (err) => {
-            console.error(`${this.unique_debug_id} TCP server error:`, err && err.message ? err.message : err);
+            console.error(`${this.unique_debug_id} ${this._stream_protocol()} server error:`, err && err.message ? err.message : err);
         });
         this._server.listen(this.port, this.ip, () => {
             // Pick up the real bound port when 0 (ephemeral) was requested.
@@ -88,7 +141,7 @@ class Transports {
 
     close(callback){
         this._closed = true;
-        if(this.type && this._is_tcp()){
+        if(this._is_stream()){
             const sockets = Array.from((this._connections || new Map()).values());
             if(this._connections) this._connections.clear();
             sockets.forEach((s) => { try { s.destroy(); } catch (e) {} });
@@ -110,8 +163,8 @@ class Transports {
 
     send(message, ip, port, callback){
         console.log(`${this.unique_debug_id} Sending Message To: ${ip}:${port}`)
-        if(this._is_tcp()){
-            this._tcp_send(message, ip, port, callback);
+        if(this._is_stream()){
+            this._stream_send(message, ip, port, callback);
             return;
         }
         if(this.socket === null){
@@ -128,7 +181,7 @@ class Transports {
         })
     }
 
-    _tcp_send(message, ip, port, callback){
+    _stream_send(message, ip, port, callback){
         if(this._closed){
             const err = new Error('Transport socket is closed');
             console.error(err.message);
@@ -136,18 +189,28 @@ class Transports {
             return;
         }
         // RFC 3261: over a connection-oriented transport the sent-by in Via must
-        // advertise TCP so the far side does not try to send UDP back to us.
-        const text = String(message).replace(/(Via: SIP\/2\.0\/)UDP/g, '$1TCP');
+        // advertise TCP/TLS so the far side does not try to send UDP back to us.
+        const text = String(message).replace(new RegExp('(Via: SIP\\/2\\.0\\/)UDP', 'g'), `Via: SIP/2.0/${this._stream_protocol()}`);
         const key = `${ip}:${port}`;
         let socket = this._connections.get(key);
         if(!socket){
-            socket = net.connect(port, ip);
+            if(this._is_tls()){
+                socket = tls.connect({
+                    host: ip,
+                    port,
+                    servername: ip,
+                    rejectUnauthorized: this._verify_peer(),
+                    ca: this._tls_credentials().ca,
+                });
+            } else {
+                socket = net.connect(port, ip);
+            }
             this._connections.set(key, socket);
-            // net.Socket buffers writes made before the connection is established;
-            // the write callbacks fire once flushed or fail with an error on destroy.
+            // Stream sockets buffer writes made before the connection is
+            // established; write callbacks fire once flushed or fail on destroy.
             this._track_socket(socket);
             socket.on('error', (err) => {
-                console.error(`${this.unique_debug_id} TCP send error:`, err && err.message ? err.message : err);
+                console.error(`${this.unique_debug_id} ${this._stream_protocol()} send error:`, err && err.message ? err.message : err);
                 this._connections.delete(key);
             });
             socket.on('close', () => {
@@ -158,7 +221,7 @@ class Transports {
     }
 
     on(callback){
-        if(this._is_tcp()){
+        if(this._is_stream()){
             this._message_handler = callback;
             return;
         }

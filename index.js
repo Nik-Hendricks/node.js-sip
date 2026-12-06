@@ -15,6 +15,7 @@ class VOIP{
             type: props.transport.type || 'udp4',
             port: props.transport.port || Math.floor(Math.random() * 65535) + 1,
             ip: (props.transport && props.transport.ip) ? props.transport.ip : utils.getLocalIpAddress(),
+            tls: props.transport.tls,
         });
         this.SessionManager = new RTP.SessionManager();
         this.utils = utils;
