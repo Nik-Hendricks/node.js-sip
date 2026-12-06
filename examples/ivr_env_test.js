@@ -46,9 +46,10 @@ const cfg = {
   timeout: Number(process.env.SIP_TIMEOUT_MS || 45000),
   audioPort: Number(process.env.SIP_AUDIO_PORT || 16000),
   hangupAfterMs: Number(process.env.IVR_HANGUP_AFTER_MS || 0),
+  inboundOnly: process.env.INBOUND_ONLY === '1',
 };
 
-const required = ['username', 'password', 'server', 'target'];
+const required = cfg.inboundOnly ? ['username', 'password', 'server'] : ['username', 'password', 'server', 'target'];
 for (const key of required) {
   if (!cfg[key]) {
     console.error('Missing required environment variable for ' + key);
@@ -154,6 +155,7 @@ const client = new VOIP({
   register_password: cfg.password,
   register_ip: cfg.server,
   register_port: cfg.port,
+  accept_sdp: makeSdp(),
   transport: {
     type: 'udp4',
     port: cfg.localPort,
@@ -162,8 +164,27 @@ const client = new VOIP({
 }, (event) => {
   console.log('SIP event:', event && event.type, event && event.message && event.message.statusCode);
 
+  if (event && event.type === 'INCOMING_CALL') {
+    // Someone called our registered number (e.g. from the user's handset).
+    // The library answered with 200 OK + our SDP and ACKed; repoint the
+    // RTP session at the provider media address from the INVITE SDP so our
+    // prompts play to the caller and inbound DTMF can be detected.
+    const dialog = event.dialog;
+    console.log('INCOMING CALL from ' + dialog.remote_username + ' — answering');
+    if (dialog.remote_sdp && dialog.remote_sdp.indexOf('m=audio') !== -1) {
+      rtpSession.sdp = dialog.remote_sdp;
+      rtpSession.setAudioFile(PROMPTS.main);
+      console.log('RTP repointed to caller media; playing main prompt');
+    }
+    statsTimer = setInterval(() => {
+      console.log(JSON.stringify({event: 'media_stats', inbound: rtpSession.rtpStats(), outbound: rtpSession.outboundStats()}));
+    }, 3000);
+    return;
+  }
+
   if (event && event.type === 'REGISTERED') {
     console.log('Registered successfully');
+    if (cfg.inboundOnly) return;
     setTimeout(() => {
       client.uac_init_call({
         to: cfg.target,
