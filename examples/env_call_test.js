@@ -46,9 +46,16 @@ const cfg = {
   timeout: Number(process.env.SIP_TIMEOUT_MS || 45000),
   audioPort: Number(process.env.SIP_AUDIO_PORT || 16000),
   hangupAfterMs: Number(process.env.SIP_HANGUP_AFTER_MS || 0),
+  audioFile: process.env.SIP_AUDIO_FILE || (fs.existsSync(require('path').join(__dirname, '..', 'sounds', 'test.ulaw'))
+    ? require('path').join(__dirname, '..', 'sounds', 'test.ulaw')
+    : require('path').join(__dirname, '..', 'sounds', 'test.mp3')),
 };
 
-const required = ['username', 'password', 'server', 'target'];
+// Calling our own registered number through the provider makes it loop the INVITE
+// back to us: a full end-to-end test of register/auth/INVITE/200/ACK/RTP/BYE.
+if (!cfg.target) cfg.target = cfg.username;
+
+const required = ['username', 'password', 'server'];
 for (const key of required) {
   if (!cfg[key]) {
     console.error('Missing required environment variable for ' + key);
@@ -63,8 +70,10 @@ let finished = false;
 function finish(code) {
   if (finished) return;
   finished = true;
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  if (hangupTimer) { clearTimeout(hangupTimer); hangupTimer = null; }
   try { rtpSession.stop(); } catch (e) {}
-  console.log('Exiting with code ' + code);
+  console.log('Exiting with code ' + code + ' (inbound RTP packets: ' + rtpSession.received_packets + ')');
   process.exit(code);
 }
 
@@ -84,10 +93,37 @@ function makeSdp(callId) {
 }
 
 const callId = 'env-test-' + Date.now();
+let client = null;
 let hangupTimer = null;
+let statsTimer = null;
+let answeredAt = 0;
+
+function sendBye(dialog){
+  // We are the callee leg: From is us (our dialog tag), To is the caller (their tag).
+  const byeHeaders = {
+    'Via': { uri: { ip: cfg.localIp, port: client.transport.port }, branch: SIP.Builder.generateBranch() },
+    'To': { contact: { username: dialog.remote_username, ip: dialog.remote_ip }, tag: dialog.remote_tag },
+    'From': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port }, tag: dialog.local_tag },
+    'CSeq': { count: 2, method: 'BYE' },
+    'Call-ID': callId,
+    'Contact': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port } },
+  };
+  client.server_send(
+    SIP.Builder.SIPMessageObject({
+      method: 'BYE',
+      requestUri: `sip:${dialog.remote_username}@${dialog.remote_ip}:${dialog.remote_port}`,
+      headers: byeHeaders,
+    }),
+    dialog.remote_ip,
+    dialog.remote_port
+  );
+  console.log('BYE sent');
+  setTimeout(() => finish(0), 2000);
+}
 
 const rtpSession = new RTP.SessionManager().new_session({
   call_id: 'env-rtp-test',
+  audio_file: cfg.audioFile,
   sdp: 'v=0\r\no=rtp 0 0 IN IP4 127.0.0.1\r\ns=rtp\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9999 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n',
   dtmf_callback: (event) => {
     console.log('DTMF detected:', event.digit, 'duration:', event.duration, 'end:', event.end);
@@ -101,12 +137,13 @@ rtpSession.dtmf((event) => {
 
 
 function start_client(server_address){
-const client = new VOIP({
+client = new VOIP({
   type: 'client',
   username: cfg.username,
   register_password: cfg.password,
   register_ip: server_address,
   register_port: cfg.port,
+  accept_sdp: makeSdp(callId),
   auto_ack: false,
   transport: {
     type: 'udp4',
@@ -211,6 +248,26 @@ const client = new VOIP({
         },
       });
     }, 250);
+  }
+
+  if (event && event.type === 'INCOMING_CALL') {
+    // Provider looped the call back to our registered contact (self-loop test).
+    // The library already sent 200 OK + ACK. Do NOT repoint RTP here: the
+    // looped-back INVITE's SDP carries the provider's callee-leg media port, and
+    // emitting a burst of RTP at it confuses the provider's media relay (it then
+    // latches our soon-dead socket as the media destination and stops sending to
+    // our advertised SDP port). The 200 OK for our outbound INVITE carries the
+    // authoritative media address; repoint there only.
+    const dialog = event.dialog;
+    console.log('Inbound call answered via provider self-loop from ' + dialog.remote_username);
+    answeredAt = Date.now();
+    statsTimer = setInterval(() => {
+      console.log(JSON.stringify({event: 'media_stats', elapsed_ms: Date.now() - answeredAt, inbound: rtpSession.rtpStats(), outbound: rtpSession.outboundStats()}));
+    }, 3000);
+    if (cfg.hangupAfterMs > 0) {
+      hangupTimer = setTimeout(() => sendBye(dialog), cfg.hangupAfterMs);
+    }
+    return;
   }
 
   if (event && event.type === 'REGISTER_FAILED') {

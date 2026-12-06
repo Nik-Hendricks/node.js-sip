@@ -7,6 +7,8 @@ Node.js SIP and RTP toolbox used for building a User Agent Client (UAC), a User 
 This workspace has been hardened for the available test flow:
 
 - `npm test` passes: 33 tests.
+- Calls through the CallCentric provider work end-to-end. `examples/env_call_test.js` with `SIP_TARGET` set to your own registered number performs a provider self-loop test: register → digest auth → INVITE → the provider loops the call back → the library answers with 200 OK + ACK → two-way G.711 media flows (~50 packets/s each direction) → in-dialog BYE tears the call down.
+- Client-mode UAs can now answer provider-delivered INVITEs (`accept()`); requests are routed to the request handlers instead of being swallowed by outbound-call callback matching.
 - Route forwarding is supported: a route (for example a trunk route) can declare `forward_to` so incoming calls are handed to a specific user instead of being dialed out, with chained forwards, cycle protection, and a hop limit. See `examples/forward_trunk_to_user.js`.
 - `examples/b2bua_local_ivr_test.js` proves a local 127.0.0.1 client-to-IVR call can be acknowledged and kept alive past the 4-second range observed on the external CallCentric test.
 - The IVR environment test in `examples/ivr_env_test.js` uses UDP, direct G.711 uLaw RTP, RTCP sender reports, and loopback-safe NAT binding via the local configured `SIP_LOCAL_IP`.
