@@ -74,12 +74,13 @@ function makeProxy(port, behavior) {
 }
 
 // Drives a VOIP client placing one INVITE and resolves with the final callback type.
-function inviteClient(port) {
+function inviteClient(port, extraProps) {
   return new Promise((resolve) => {
     const v = new VOIP({
       type: 'client', username: '1000', register_password: PASSWORD,
       register_ip: '127.0.0.1', register_port: port,
       transport: { type: 'udp4', port: 0, ip: '127.0.0.1' },
+      ...extraProps,
     }, () => {});
     let settled = false;
     const settle = (type) => { if (!settled) { settled = true; resolve({ type, v }); } };
@@ -115,7 +116,7 @@ test('persistent stale=TRUE challenges are capped by the stale retry budget', wr
     status: 401,
     challenge: `Digest realm="testrealm", nonce="${st.issueNonce()}", algorithm=MD5, stale=TRUE`,
   }));
-  const { type, v } = await inviteClient(15422);
+  const { type, v } = await inviteClient(15422, { max_stale_retries: 3 });
   try {
     assert.strictEqual(type, 'CALL_FAILED');
     assert.ok(state.invites <= 6, `expected stale cap to bound attempts (<=6 INVITEs), got ${state.invites}`);

@@ -74,12 +74,13 @@ function makeRegistrar(port, behavior) {
 }
 
 // Drives a VOIP client registration and resolves with the final callback type.
-function registerClient(port) {
+function registerClient(port, extraProps) {
   return new Promise((resolve) => {
     const v = new VOIP({
       type: 'client', username: '1000', register_password: PASSWORD,
       register_ip: '127.0.0.1', register_port: port,
       transport: { type: 'udp4', port: 0, ip: '127.0.0.1' },
+      ...extraProps,
     }, (d) => {
       if (d && (d.type === 'REGISTERED' || d.type === 'REGISTER_FAILED')) {
         resolve({ type: d.type, v });
@@ -125,7 +126,7 @@ test('persistent stale=TRUE challenges are capped by the stale retry budget', wr
     status: 401,
     challenge: `Digest realm="testrealm", nonce="${st.issueNonce()}", algorithm=MD5, stale=TRUE`,
   }));
-  const { type, v } = await registerClient(15413);
+  const { type, v } = await registerClient(15413, { max_stale_retries: 3 });
   try {
     assert.strictEqual(type, 'REGISTER_FAILED');
     assert.ok(state.registers <= 5, `expected stale cap to bound attempts (<=5 REGISTERs), got ${state.registers}`);
