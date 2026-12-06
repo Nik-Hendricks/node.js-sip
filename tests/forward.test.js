@@ -32,7 +32,7 @@ test('incoming call to a trunk is forwarded to a specific user', { timeout: 2000
     const cseq = grab('CSeq');
     if (to && !/tag=/i.test(to)) to += ' ;tag=fakeusertag';
     const body = 'v=0\r\no=fakeuser 0 1 IN IP4 127.0.0.1\r\ns=fakeuser\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 16000 RTP/AVP 0\r\n';
-    const head = `200 OK SIP/2.0\r\n${via}\r\n${from}\r\n${to}\r\n${callid}\r\n${cseq}\r\nContact: <sip:1001@127.0.0.1:${USER_PORT}>\r\nContent-Type: application/sdp\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    const head = `SIP/2.0 200 OK\r\n${via}\r\n${from}\r\n${to}\r\n${callid}\r\n${cseq}\r\nContact: <sip:1001@127.0.0.1:${USER_PORT}>\r\nContent-Type: application/sdp\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
     userSock.send(head, rinfo.port, rinfo.address);
   });
 

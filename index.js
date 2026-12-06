@@ -195,6 +195,8 @@ class VOIP{
         this.register_ip = props.register_ip;
         this.register_port = props.register_port || 5060;
         this.register_password = props.register_password;
+        // SDP offered in 200 OK responses to inbound INVITEs accepted in client mode.
+        this.accept_sdp = props.accept_sdp || '';
         this.ip = this.transport.ip;
         this.port = this.transport.port;
         this.max_retries = 20;
@@ -266,6 +268,19 @@ class VOIP{
                 this.message_stack[call_id] = [];
             }
             this.message_stack[call_id].push({message:res, sent: false})
+
+            // Incoming REQUESTS from the provider must go through the request
+            // handlers, never through the outbound-call callback: a looped-back
+            // INVITE (calling our own registered number) shares our Call-ID, so
+            // Call-ID callback matching would otherwise swallow it unanswered.
+            if (res.method !== undefined && res.statusCode === undefined && /^[A-Za-z_-]+$/.test(res.method)) {
+                if (user_agent_type == 'client') {
+                    this.uac_responses(msg, client_callback);
+                } else {
+                    this.uas_responses(msg, client_callback);
+                }
+                return;
+            }
 
 
             let cb = check_for_callbacks(tag, branch);
@@ -371,6 +386,75 @@ class VOIP{
         }else if (type == 'INVITE') {
             console.log('uac_responses > INVITE')
             this.accept(res, SIP.Parser.parse(msg.toString()).body, client_callback)
+        }else if (type == 'CANCEL') {
+            console.log('uac_responses > CANCEL')
+            let h = SIP.Parser.ParseHeaders(res.headers)
+            this.send(SIP.Builder.SIPMessageObject({
+                isResponse: true,
+                statusCode: 200,
+                statusText: 'OK',
+                headers: h,
+            }))
+        }
+    }
+
+    accept(res, body, client_callback){
+        // An incoming INVITE arrived on a client-mode transport (the provider
+        // looped our call back to our registered contact, or dialed us directly).
+        // Answer it with 200 OK carrying our SDP (props.accept_sdp), then ACK the
+        // dialog so the provider considers the call answered and media can flow.
+        const h = SIP.Parser.ParseHeaders(res.headers);
+        const remote_username = h.From && h.From.contact ? h.From.contact.username : this.username;
+        const remote_ip = (h.Contact && h.Contact.contact && h.Contact.contact.ip) || (h.From && h.From.contact && h.From.contact.ip) || this.register_ip;
+        const remote_port = (h.Contact && h.Contact.contact && h.Contact.contact.port) || this.register_port;
+        const our_tag = SIP.Builder.generateTag();
+
+        // 200 OK: echo the request's Via branch/From tag; our generated To tag
+        // becomes our side of the dialog.
+        this.server_send(SIP.Builder.SIPMessageObject({
+            isResponse: true,
+            statusCode: 200,
+            statusText: 'OK',
+            headers: {
+                'Via': { uri: { ip: this.transport.ip, port: this.transport.port }, branch: h.Via.branch },
+                'To': { contact: { username: this.username, ip: this.transport.ip, port: this.transport.port }, tag: our_tag },
+                'From': { contact: { username: remote_username, ip: remote_ip }, tag: h.From.tag },
+                'Call-ID': h['Call-ID'],
+                'CSeq': { count: h.CSeq.count, method: 'INVITE' },
+                'Contact': { contact: { username: this.username, ip: this.transport.ip, port: this.transport.port } },
+                'Content-Type': 'application/sdp',
+            },
+            body: this.accept_sdp || '',
+        }), remote_ip, remote_port);
+
+        // In-dialog ACK: From carries our dialog tag, To carries the remote tag.
+        this.server_send(SIP.Builder.SIPMessageObject({
+            isResponse: false,
+            method: 'ACK',
+            requestUri: `sip:${remote_username}@${remote_ip}:${remote_port}`,
+            headers: {
+                'Via': { uri: { ip: this.transport.ip, port: this.transport.port }, branch: SIP.Builder.generateBranch() },
+                'To': { contact: { username: remote_username, ip: remote_ip }, tag: h.From.tag },
+                'From': { contact: { username: this.username, ip: this.transport.ip, port: this.transport.port }, tag: our_tag },
+                'CSeq': { count: h.CSeq.count, method: 'INVITE' },
+                'Call-ID': h['Call-ID'],
+            },
+        }), remote_ip, remote_port);
+
+        console.log('Accepted inbound INVITE from ' + remote_username + ' @ ' + remote_ip + ':' + remote_port);
+        if (client_callback) {
+            client_callback({
+                type: 'INCOMING_CALL',
+                message: res,
+                dialog: {
+                    remote_username,
+                    remote_ip,
+                    remote_port,
+                    remote_tag: h.From.tag,
+                    local_tag: our_tag,
+                    remote_sdp: body || '',
+                },
+            });
         }
     }
 
@@ -543,9 +627,15 @@ class VOIP{
 
     ack(props){
         props = props || {};
+        // In-dialog ACK: the Via sent-by must be OUR transport address (not the
+        // remote target), and the To header must match the dialog's remote target.
+        // Callers can pass props.to_uri (the dialog's To URI, e.g. from the 200 OK)
+        // to get an exact match; otherwise the To URI is derived from props.to/ip.
         const headers = {
-            'Via': props.branch ? { uri: { ip: props.ip || this.transport.ip, port: props.port || this.transport.port }, branch: props.branch } : { uri: { ip: this.transport.ip, port: this.transport.port } },
-            'To': { contact: { username: props.to, ip: props.ip || this.transport.ip, port: props.port }, tag: props.to_tag },
+            'Via': { uri: { ip: this.transport.ip, port: this.transport.port }, branch: props.branch || SIP.Builder.generateBranch() },
+            'To': props.to_uri
+                ? { raw: props.to_tag ? `${props.to_uri};tag=${props.to_tag}` : props.to_uri }
+                : { contact: { username: props.to, ip: props.ip || this.transport.ip, port: props.port }, tag: props.to_tag },
             'From': { contact: { username: props.from, ip: this.transport.ip, port: this.transport.port }, tag: props.from_tag },
             'CSeq': { count: props.cseq || 1, method: 'ACK' },
             'Call-ID': props.callId,
@@ -557,6 +647,7 @@ class VOIP{
             headers: headers,
         });
         if(props.ip && props.port){
+            if(process.env.SIP_DEBUG_ACK) console.log('DEBUG ACK >>>\n' + SIP.Builder.Build(message));
             this.server_send(message, props.ip, props.port);
         }else{
             this.send(message);

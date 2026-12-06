@@ -65,15 +65,20 @@ class Session{
             this._handleRtpPacket(msg, rinfo);
         });
 
-        this._spawnOutbound();
-
         const finishStart = () => {
             if (this.callback) this.callback({type: 'SESSION_STARTED'});
         };
 
+        // Bind the listener first, then start outbound: the raw outbound stream
+        // sends from this same socket, so our RTP source port equals the
+        // advertised listen port.
         if (this.listen_ip && this.listen_port) {
-            this.rtp_socket.bind(this.listen_port, this.listen_bind_ip, finishStart);
+            this.rtp_socket.bind(this.listen_port, this.listen_bind_ip, () => {
+                this._spawnOutbound();
+                finishStart();
+            });
         } else {
+            this._spawnOutbound();
             finishStart();
         }
     }
@@ -109,7 +114,7 @@ class Session{
         this._outboundProcess = null;
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
-        if (this.outbound_socket) {
+        if (this.outbound_socket && !this._outbound_shared) {
             try { this.outbound_socket.close(); } catch (e) { /* ignore */ }
         }
         this.outbound_socket = null;
@@ -133,7 +138,12 @@ class Session{
         this.outbound_offset = 0;
         this.outbound_packet_count = 0;
         this.outbound_octet_count = 0;
-        const socket = dgram.createSocket('udp4');
+        // Share the session's listener socket when available: the outbound source
+        // port then equals our advertised RTP port, so providers that latch the
+        // media destination from our RTP source (symmetric RTP) send media back
+        // to the port we actually read on.
+        const socket = this.rtp_socket || dgram.createSocket('udp4');
+        this._outbound_shared = Boolean(this.rtp_socket);
         this.outbound_socket = socket;
         const targetIp = parsed_sdp.ip;
         const targetPort = parsed_sdp.port;

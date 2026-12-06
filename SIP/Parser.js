@@ -263,7 +263,10 @@ const Parser = {
     parse: (message) => {
         const lines = message.split('\r\n');
         const firstLine = lines.shift();
-        const isResponse = firstLine.startsWith('SIP');
+        // Responses start with "SIP/2.0 <code>" but some endpoints send them in a
+        // nonstandard order ("200 OK SIP/2.0"); detect both forms so responses are
+        // never mistaken for requests.
+        const isResponse = firstLine.startsWith('SIP') || /^\s*\d{3}(\s|$)/.test(firstLine);
       
         if (isResponse) {
           // Parse SIP response

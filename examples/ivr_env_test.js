@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 
 function loadDotEnv(file) {
   try {
@@ -45,9 +46,10 @@ const cfg = {
   timeout: Number(process.env.SIP_TIMEOUT_MS || 45000),
   audioPort: Number(process.env.SIP_AUDIO_PORT || 16000),
   hangupAfterMs: Number(process.env.IVR_HANGUP_AFTER_MS || 0),
+  inboundOnly: process.env.INBOUND_ONLY === '1',
 };
 
-const required = ['username', 'password', 'server', 'target'];
+const required = cfg.inboundOnly ? ['username', 'password', 'server'] : ['username', 'password', 'server', 'target'];
 for (const key of required) {
   if (!cfg[key]) {
     console.error('Missing required environment variable for ' + key);
@@ -145,6 +147,7 @@ function makeSdp() {
   ].join('\r\n') + '\r\n';
 }
 
+function create_client(){
 const client = new VOIP({
   type: 'client',
   auto_ack: false,
@@ -152,6 +155,7 @@ const client = new VOIP({
   register_password: cfg.password,
   register_ip: cfg.server,
   register_port: cfg.port,
+  accept_sdp: makeSdp(),
   transport: {
     type: 'udp4',
     port: cfg.localPort,
@@ -160,8 +164,27 @@ const client = new VOIP({
 }, (event) => {
   console.log('SIP event:', event && event.type, event && event.message && event.message.statusCode);
 
+  if (event && event.type === 'INCOMING_CALL') {
+    // Someone called our registered number (e.g. from the user's handset).
+    // The library answered with 200 OK + our SDP and ACKed; repoint the
+    // RTP session at the provider media address from the INVITE SDP so our
+    // prompts play to the caller and inbound DTMF can be detected.
+    const dialog = event.dialog;
+    console.log('INCOMING CALL from ' + dialog.remote_username + ' — answering');
+    if (dialog.remote_sdp && dialog.remote_sdp.indexOf('m=audio') !== -1) {
+      rtpSession.sdp = dialog.remote_sdp;
+      rtpSession.setAudioFile(PROMPTS.main);
+      console.log('RTP repointed to caller media; playing main prompt');
+    }
+    statsTimer = setInterval(() => {
+      console.log(JSON.stringify({event: 'media_stats', inbound: rtpSession.rtpStats(), outbound: rtpSession.outboundStats()}));
+    }, 3000);
+    return;
+  }
+
   if (event && event.type === 'REGISTERED') {
     console.log('Registered successfully');
+    if (cfg.inboundOnly) return;
     setTimeout(() => {
       client.uac_init_call({
         to: cfg.target,
@@ -172,6 +195,7 @@ const client = new VOIP({
         from_tag: SIP.Builder.generateTag(),
         branch: SIP.Builder.generateBranch(),
         body: makeSdp(),
+        auto_ack: false,
         client_callback: (response) => {
           const statusCode = response && response.message && response.message.statusCode;
           const method = response && response.message && response.message.method;
@@ -189,11 +213,13 @@ const client = new VOIP({
             const contact = headers.Contact && headers.Contact.contact;
             const ip = (contact && contact.ip) || cfg.server;
             const port = (contact && contact.port) || cfg.port;
+            const to_uri = headers.To && headers.To.contact ? `sip:${headers.To.contact.username}@${headers.To.contact.ip}` : undefined;
 
             client.ack({
               to: cfg.target,
               ip,
               port,
+              to_uri,
               from: cfg.username,
               to_tag: headers.To.tag,
               from_tag: headers.From.tag,
@@ -241,6 +267,17 @@ const client = new VOIP({
     console.log('Remote BYE received');
     finish(0);
   }
+});
+}
+
+// The provider DNS-round-robins across edge servers that do not share auth or
+// dialog state; pin one edge for the whole run (same approach as env_call_test).
+dns.lookup(cfg.server, (err, address) => {
+  if (!err && address && address !== cfg.server) {
+    console.log('Pinned provider ' + cfg.server + ' to ' + address + ' for consistent edge routing');
+    cfg.server = address;
+  }
+  create_client();
 });
 
 function hangup(ip, port, headers) {
