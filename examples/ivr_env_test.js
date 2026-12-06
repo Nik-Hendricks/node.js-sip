@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 
 function loadDotEnv(file) {
   try {
@@ -145,6 +146,7 @@ function makeSdp() {
   ].join('\r\n') + '\r\n';
 }
 
+function create_client(){
 const client = new VOIP({
   type: 'client',
   auto_ack: false,
@@ -244,6 +246,17 @@ const client = new VOIP({
     console.log('Remote BYE received');
     finish(0);
   }
+});
+}
+
+// The provider DNS-round-robins across edge servers that do not share auth or
+// dialog state; pin one edge for the whole run (same approach as env_call_test).
+dns.lookup(cfg.server, (err, address) => {
+  if (!err && address && address !== cfg.server) {
+    console.log('Pinned provider ' + cfg.server + ' to ' + address + ' for consistent edge routing');
+    cfg.server = address;
+  }
+  create_client();
 });
 
 function hangup(ip, port, headers) {
