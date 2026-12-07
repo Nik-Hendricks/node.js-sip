@@ -5,6 +5,7 @@ class IVRManager{
     constructor(VOIP){
         this.VOIP = VOIP;
         this.items = {};
+        this.streams = {};
     }
 
     addIVR(props){
@@ -13,7 +14,6 @@ class IVRManager{
         ivr.stop_stream = this.stop_stream.bind(this);
         ivr.handle_dtmf = this.handle_dtmf.bind(this);
         this.items[String(props.name)] = ivr;
-        console.log(this.items)
     }
 
     removeIVR(name){
@@ -23,7 +23,9 @@ class IVRManager{
     IVR(props){
         return {
             name: String(props.name),
-            streams: [],
+            // DTMF digits that should hang the call up when pressed during a prompt.
+            hangup_digits: Array.from(props.hangup_digits || ['0']).map(String),
+            streams: {},
         }
     }
 
@@ -104,7 +106,7 @@ class IVRManager{
         this.streams[call_id] = ffmpeg;
 
         ffmpeg.stdout.on('data', (data) => {
-            console.log(`stdout: ${data}`);
+            // stdout is unused; keep a handler so no stray pipe errors surface.
         });
         ffmpeg.stderr.on('data', (data) => {
             console.error(`stderr: ${data}`);
@@ -112,11 +114,9 @@ class IVRManager{
     }
 
     stop_stream(call_id){
-        console.log('Stopping Stream')  
         if (this.streams[call_id] && typeof this.streams[call_id].kill === 'function') {
             this.streams[call_id].kill('SIGINT');
         }
-        delete this.streams[call_id];
         delete this.streams[call_id];
     }
 

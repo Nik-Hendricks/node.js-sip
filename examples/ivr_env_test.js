@@ -69,6 +69,7 @@ const PROMPTS = {
 };
 
 const callId = 'ivr-env-test-' + Date.now();
+const bootTime = Date.now();
 const rtpSession = (new RTP.SessionManager()).new_session({
   call_id: callId,
   sdp: [
@@ -116,7 +117,7 @@ const ivr = new SIP.IvrFlow({
         '0': { hangup: 'goodbye' },
         default: { state: 'invalid' },
       },
-      timeout: { maxRetries: 1, giveUp: { hangup: 'timeout' } },
+      timeout: { ms: 12000, maxRetries: 2, giveUp: { hangup: 'timeout' } },
     },
     sales:      submenu(),
     support:    submenu(),
@@ -189,6 +190,7 @@ let answerTime = 0;
 let finished = false;
 let hangupTimer = null;
 let statsTimer = null;
+let inboundRemote = null; // dialog info for inbound calls, used by hangup()
 
 function makeSdp() {
   return [
@@ -205,8 +207,11 @@ function makeSdp() {
   ].join('\r\n') + '\r\n';
 }
 
+// Module-scope so hangup()/finish() can reach it; create_client() assigns it.
+let client = null;
+
 function create_client(){
-const client = new VOIP({
+client = new VOIP({
   type: 'client',
   auto_ack: false,
   username: cfg.username,
@@ -229,6 +234,22 @@ const client = new VOIP({
     // prompts play to the caller and inbound DTMF can be detected.
     const dialog = event.dialog;
     console.log('INCOMING CALL from ' + dialog.remote_username + ' — answering');
+    inboundRemote = dialog;
+    // Capture dialog identities from the provider's INVITE: an in-dialog BYE
+    // must mirror them (their Call-ID, their tags, and the URIs exactly as
+    // the provider addressed them — From of our BYE is the INVITE's To URI).
+    const inviteHeaders = event.message && event.message.headers ? SIP.Parser.ParseHeaders(event.message.headers) : null;
+    inboundRemote.callId = inviteHeaders ? inviteHeaders['Call-ID'] : undefined;
+    inboundRemote.inviteFrom = inviteHeaders && inviteHeaders.From && inviteHeaders.From.contact
+      ? { username: inviteHeaders.From.contact.username, host: inviteHeaders.From.contact.ip } : null;
+    inboundRemote.inviteTo = inviteHeaders && inviteHeaders.To && inviteHeaders.To.contact
+      ? { username: inviteHeaders.To.contact.username, host: inviteHeaders.To.contact.ip } : null;
+    inboundRemote.inviteCseq = inviteHeaders && inviteHeaders.CSeq ? Number(inviteHeaders.CSeq.count) : null;
+    // The provider's Contact from its INVITE is the remote target Callcentric
+    // expects in the Request-URI of our in-dialog requests (it routes by that
+    // user). Without it, in-dialog BYEs get 404 "Not here".
+    inboundRemote.inviteContact = inviteHeaders && inviteHeaders.Contact && inviteHeaders.Contact.contact
+      ? { username: inviteHeaders.Contact.contact.username, host: inviteHeaders.Contact.contact.ip, port: inviteHeaders.Contact.contact.port } : null;
     if (dialog.remote_sdp && dialog.remote_sdp.indexOf('m=audio') !== -1) {
       // setRemoteSdp unions any telephone-event payload types the provider's
       // SDP negotiates, so RFC 2833 DTMF decodes regardless of PT numbering.
@@ -240,6 +261,16 @@ const client = new VOIP({
     statsTimer = setInterval(() => {
       console.log(JSON.stringify({event: 'media_stats', inbound: rtpSession.rtpStats(), outbound: rtpSession.outboundStats()}));
     }, 3000);
+    return;
+  }
+
+  if (event && event.type === 'ACK') {
+    // The provider ACKed our 200 OK: the dialog is established and media is
+    // now actually flowing. Restart the current prompt from the top so the
+    // caller never hears audio starting mid-prompt.
+    console.log('ACK received — resyncing prompt playback to start');
+    answerTime = answerTime || Date.now();
+    playPromptFor(ivr.state || 'main');
     return;
   }
 
@@ -272,6 +303,9 @@ const client = new VOIP({
             answerTime = Date.now();
             const headers = SIP.Parser.ParseHeaders(response.message.headers);
             const contact = headers.Contact && headers.Contact.contact;
+            // Callcentric routes in-dialog requests by Request-URI user; for an
+            // outbound call the remote target is the provider's Contact user.
+            outboundRemoteContact = contact ? { username: contact.username, ip: contact.ip, port: contact.port } : null;
             const ip = (contact && contact.ip) || cfg.server;
             const port = (contact && contact.port) || cfg.port;
             const to_uri = headers.To && headers.To.contact ? `sip:${headers.To.contact.username}@${headers.To.contact.ip}` : undefined;
@@ -344,27 +378,74 @@ dns.lookup(cfg.server, (err, address) => {
   create_client();
 });
 
+let outboundRemoteContact = null;
+
 function hangup(ip, port, headers) {
   if (hangupTimer) clearTimeout(hangupTimer);
-  if (!ip) return;
+  // Callcentric routes in-dialog requests by the Request-URI user: it must be
+  // the remote target the provider itself issued (the contact user from their
+  // INVITE / 200 OK, e.g. "btpsh-xxxx"), not our registered user or the
+  // caller's URI. Anything else gets a 404 "Not here".
+  let ruriUser = null;
+  let ruriHost = ip;
+  let ruriPort = port;
+  let toContact = { username: cfg.target, ip, port };
+  let fromContact = { username: cfg.username, ip: cfg.localIp, port: client.transport.port };
+  let dialogCallId = callId;
+  let toTag = headers && headers.To ? headers.To.tag : undefined;
+  let fromTag = headers && headers.From ? headers.From.tag : undefined;
+
+  if (!ip && inboundRemote) {
+    // Inbound call: remote target = provider's INVITE contact.
+    const c = inboundRemote.inviteContact;
+    if (c && c.username) {
+      ruriUser = c.username;
+      ruriHost = c.host;
+      ruriPort = c.port || 5060;
+    } else {
+      ruriUser = inboundRemote.remote_username || cfg.username;
+      ruriHost = inboundRemote.remote_ip;
+      ruriPort = inboundRemote.remote_port;
+    }
+    if (inboundRemote.callId) dialogCallId = inboundRemote.callId;
+    if (inboundRemote.inviteTo) toTag = inboundRemote.inviteTo.tag || toTag;
+    if (inboundRemote.inviteFrom) fromTag = inboundRemote.inviteFrom.tag || fromTag;
+  } else if (outboundRemoteContact && outboundRemoteContact.username) {
+    ruriUser = outboundRemoteContact.username;
+    ruriHost = outboundRemoteContact.ip || ruriHost;
+    ruriPort = outboundRemoteContact.port || ruriPort;
+  } else {
+    ruriUser = cfg.target;
+  }
+  if (!ruriHost) return;
+
+  const ruri = `sip:${ruriUser}@${ruriHost}${ruriPort ? `:${ruriPort}` : ''}`;
+  console.log(`BYE ruri=${ruri} t=${((Date.now() - bootTime) / 1000).toFixed(1)}s`);
   const byeHeaders = {
     'Via': { uri: { ip: cfg.localIp, port: client.transport.port }, branch: SIP.Builder.generateBranch() },
-    'To': { contact: { username: cfg.target, ip, port }, tag: headers.To.tag },
-    'From': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port }, tag: headers.From.tag },
+    'To': { contact: { username: ruriUser, ip: ruriHost, port: ruriPort }, tag: toTag },
+    'From': { contact: fromContact, tag: fromTag },
     'CSeq': { count: 2, method: 'BYE' },
-    'Call-ID': callId,
+    'Call-ID': dialogCallId,
     'Contact': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port } },
   };
-  client.server_send(
-    SIP.Builder.SIPMessageObject({
-      method: 'BYE',
-      requestUri: 'sip:' + cfg.target + '@' + ip + ':' + port,
-      headers: byeHeaders,
-    }),
-    ip,
-    port
-  );
+  const builtMsg = SIP.Builder.SIPMessageObject({
+    method: 'BYE',
+    requestUri: ruri,
+    headers: byeHeaders,
+    username: cfg.username,
+    password: cfg.password,
+  });
+  try {
+    client.server_send(builtMsg, ruriHost, ruriPort);
+  } catch (e) {
+    console.log(`BYE SEND ERROR: ${e && e.message}`);
+  }
+
   console.log('BYE sent');
+  // Give the provider time to acknowledge, then clean up.
+  const t = setTimeout(() => finish(0), 2500);
+  if (typeof t.unref === 'function') t.unref();
 }
 
 function finish(code) {
