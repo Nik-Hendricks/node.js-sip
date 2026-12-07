@@ -27,11 +27,12 @@ This workspace has been hardened for the available test flow:
 - DTMF decoding follows the remote SDP: telephone-event payload types are unioned from every SDP we see (our offer, the provider's 200 OK / INVITE, re-INVITEs), so DTMF works in both call directions even when the provider negotiates its own payload type (e.g. Callcentric).
 - Declarative IVR state machine (`SIP.IvrFlow`): per-state digit maps, multi-digit collection with `#` terminator and inter-digit timeout, no-input retries with give-up routes, hangup routes, and RFC 2833 event-code normalization.
 - Local loopback test that removes carrier/NAT/handset behavior from the SIP media test.
+- Pure-JS G.711 codec (`AUDIO.G711`): port of the canonical public-domain Sun g711.c, bit-exact vs ffmpeg for every input (enforced exhaustively in `npm test`). No native deps.
 
 ## Requirements
 
 - Node.js 18 or newer.
-- `ffmpeg` for regenerating or converting prompt media.
+- `ffmpeg` for regenerating or converting prompt media (not needed for G.711 encode/decode itself — `AUDIO.G711` is pure JS).
 - Shell environment variables or `examples/.env` credentials.
 - Network UDP permissions for SIP and RTP.
 
