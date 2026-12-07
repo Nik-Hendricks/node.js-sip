@@ -1,4 +1,6 @@
 const fs = require('fs');
+const path = require('path');
+const dgram = require('dgram');
 const { spawn } = require('child_process');
 const Parser = require('../SDP').Parser;
 
@@ -6,7 +8,7 @@ class Session{
     constructor(props){
         this.call_id = props.call_id;
         this.sdp = props.sdp;
-        this.audio_file = props.audio_file || require('path').join(__dirname, '..', 'sounds', 'test.mp3');
+        this.audio_file = props.audio_file || path.join(__dirname, '..', 'sounds', 'test.mp3');
         this.loop = (props.loop === undefined) ? true : (props.loop !== false && props.loop !== 0 && props.loop !== 'false');
         this.listen_sdp = props.listen_sdp;
         this.callback = props.callback;
@@ -41,7 +43,6 @@ class Session{
         this.dtmf_events = [];
         this.on_dtmf = null;
         this.listen_bind_ip = props.listen_bind_ip || require('../utils').getLocalIpAddress();
-        this._last_dtmf_end = null;
         if (typeof props.dtmf_callback === 'function') {
             this.on_dtmf = props.dtmf_callback;
         }
@@ -89,30 +90,42 @@ class Session{
         return this._spawnOutbound();
     }
 
-    _killOutboundSync(){
-        if (this.ffmpeg && typeof this.ffmpeg.pid === 'number') {
-            try { process.kill(this.ffmpeg.pid, 'SIGKILL'); } catch (e) { /* ignore */ }
-            const deadline = Date.now() + 100;
-            while (true) {
-                try {
-                    process.kill(this.ffmpeg.pid, 0);
-                } catch (e) {
-                    // Process no longer exists.
-                    break;
-                }
-                if (Date.now() >= deadline) {
-                    try { process.kill(this.ffmpeg.pid, 'SIGKILL'); } catch (e) { /* ignore */ }
-                    break;
-                }
-            }
-        }
+    // Kill the ffmpeg outbound process, if any, and reset ffmpeg-related state.
+    // Single teardown point for _spawnOutbound/stop_outbound/stop.
+    // Returns the killed pid (or null) so callers can wait for it to exit.
+    _killFfmpeg(){
+        const pid = (this.ffmpeg && typeof this.ffmpeg.pid === 'number') ? this.ffmpeg.pid : null;
         if (this.ffmpeg) {
+            if (pid !== null) {
+                try { process.kill(pid, 'SIGKILL'); } catch (e) { /* ignore */ }
+            }
             try { if (this.ffmpeg.stdout) this.ffmpeg.stdout.destroy(); } catch (e) { /* ignore */ }
             try { if (this.ffmpeg.stderr) this.ffmpeg.stderr.destroy(); } catch (e) { /* ignore */ }
             try { this.ffmpeg.unref(); } catch (e) { /* ignore */ }
         }
         this.ffmpeg = null;
-        this._outboundProcess = null;
+        return pid;
+    }
+
+    _killOutboundSync(){
+        const pid = this._killFfmpeg();
+        // Wait (briefly) for the killed process to disappear so its port is
+        // released before we rebind.
+        if (pid) {
+            const deadline = Date.now() + 100;
+            while (true) {
+                try {
+                    process.kill(pid, 0);
+                } catch (e) {
+                    // Process no longer exists.
+                    break;
+                }
+                if (Date.now() >= deadline) {
+                    try { process.kill(pid, 'SIGKILL'); } catch (e) { /* ignore */ }
+                    break;
+                }
+            }
+        }
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
         if (this.outbound_socket && !this._outbound_shared) {
@@ -124,8 +137,6 @@ class Session{
     }
 
     _startRawOutbound(parsed_sdp){
-        const fs = require('fs');
-        const dgram = require('dgram');
         let audio;
         try { audio = fs.readFileSync(this.audio_file); } catch (e) {
             console.error('Unable to read raw uLaw media data:', e && e.message ? e.message : e);
@@ -268,7 +279,6 @@ class Session{
         let ffmpeg = spawn('ffmpeg', args, {stdio: ['ignore', 'ignore', 'pipe']});
         ffmpeg.stderr.on('data', (data) => { if (process.env.SIP_DEBUG) console.error('ffmpeg:', data.toString().trim()); });
         this.ffmpeg = ffmpeg;
-        this._outboundProcess = ffmpeg;
         if (this.ffmpeg && typeof this.ffmpeg.unref === 'function') this.ffmpeg.unref();
 
         return {type: 'SESSION_OUTBOUND_STARTED', remote_ip: parsed_sdp.ip, remote_port: parsed_sdp.port, codec: selected_codec.name, audio_file: this.audio_file};
@@ -279,16 +289,7 @@ class Session{
     // without rebinding. stop() tears everything down; this is the between-calls
     // variant used by PBX examples that reuse one session across calls.
     stop_outbound(){
-        if (this.ffmpeg && typeof this.ffmpeg.pid === 'number') {
-            try { process.kill(this.ffmpeg.pid, 'SIGKILL'); } catch (e) { /* ignore */ }
-        }
-        if (this.ffmpeg) {
-            try { if (this.ffmpeg.stdout) this.ffmpeg.stdout.destroy(); } catch (e) { /* ignore */ }
-            try { if (this.ffmpeg.stderr) this.ffmpeg.stderr.destroy(); } catch (e) { /* ignore */ }
-            try { this.ffmpeg.unref(); } catch (e) { /* ignore */ }
-        }
-        this.ffmpeg = null;
-        this._outboundProcess = null;
+        this._killFfmpeg();
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
         this.outbound_socket = null;
@@ -303,16 +304,7 @@ class Session{
         }
         this.on_packet = null;
         this._last_dtmf_end = null;
-        if (this.ffmpeg && typeof this.ffmpeg.pid === 'number') {
-            try { process.kill(this.ffmpeg.pid, 'SIGKILL'); } catch (e) { /* ignore */ }
-        }
-        if (this.ffmpeg) {
-            try { if (this.ffmpeg.stdout) this.ffmpeg.stdout.destroy(); } catch (e) { /* ignore */ }
-            try { if (this.ffmpeg.stderr) this.ffmpeg.stderr.destroy(); } catch (e) { /* ignore */ }
-            try { this.ffmpeg.unref(); } catch (e) { /* ignore */ }
-        }
-        this.ffmpeg = null;
-        this._outboundProcess = null;
+        this._killFfmpeg();
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
         if (this.outbound_socket) {
@@ -454,48 +446,6 @@ class Session{
     dtmf(callback){
         this.on_dtmf = (typeof callback === 'function') ? callback : null;
         return this;
-    }
-
-
-    listen(){
-        //use ffplay to listen to the stream
-        let listen_sdp = this.listen_sdp;
-        let port = listen_sdp.match(/m=audio (\d+) RTP/)[1];
-        let ip = listen_sdp.match(/c=IN IP4 (\d+\.\d+\.\d+\.\d+)/)[1];
-        let codec_ids = listen_sdp.match(/m=audio \d+ RTP\/AVP (.+)/)[1].split(' ');
-        let ffmpeg_codec_map = {
-            'opus': 'libopus',
-            'PCMU': 'pcm_mulaw',
-            'PCMA': 'pcm_alaw',
-            'telephone-event': 'pcm_mulaw',
-            'speex': 'speex',
-            'G722': 'g722',
-            'G729': 'g729',
-            'GSM': 'gsm',
-            'AMR': 'amr',
-            'AMR-WB': 'amr_wb',
-            'iLBC': 'ilbc',
-            'iSAC': 'isac',
-        }
-
-        let codecs = [];
-
-        listen_sdp.split('\n').forEach(line => {
-            if(line.includes('a=rtpmap')){
-                let codec = line.match(/a=rtpmap:(\d+) (.+)/)[2];
-                let c_id = line.match(/a=rtpmap:(\d+) (.+)/)[1];
-                codecs.push({                    
-                    name: codec.split('/')[0],
-                    rate: codec.split('/')[1],
-                    channels: codec.split('/')[2] !== undefined ? codec.split('/')[2] : 1,
-                    id: c_id
-                })
-            }
-        })
-    }
-
-    pick_codec(codecs){
-        
     }
 }
 

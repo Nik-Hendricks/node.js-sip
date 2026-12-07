@@ -16,17 +16,6 @@ const UTILS = {
         
         return '127.0.0.1'; // Fallback when no external IPv4 interface is available
     },
-
-    split_channels(data, channels){
-      //split stereo mp3 data into 2 channels
-      var left = []
-      var right = []
-      for(var i = 0; i < data.length; i+=2){
-        left.push(data[i])
-        right.push(data[i+1])
-      }
-      return {left:left, right:right}
-    }
 }
 
 module.exports = UTILS;

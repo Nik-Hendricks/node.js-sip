@@ -149,15 +149,12 @@ class VOIP{
                     call_id: props.root_invite_headers['Call-ID'],
                     sdp: props.root_invite_body,
                     dtmf_callback: (event) => {
+                        // RFC 2833 DTMF, decoded in RTP/Session from telephone-event packets.
                         console.log('IVR DTMF:', event.digit, 'duration:', event.duration);
                         if (hangup_digits.has(String(event.digit))) {
                             console.log('IVR HANGUP DIGIT PRESSED — tearing down call');
-                            // Stop the prompt audio first, then hang up the call.
-                            this.IVRManager.stop_stream(props.root_invite_headers['Call-ID']);
                             try { s.stop(); } catch (e) { /* already stopped */ }
                             this.server_hangup(props.root_invite_headers);
-                        } else if (ivr_ep && typeof ivr_ep.handle_dtmf === 'function') {
-                            ivr_ep.handle_dtmf(event.digit, event);
                         }
                     },
                     callback: (d) => {
