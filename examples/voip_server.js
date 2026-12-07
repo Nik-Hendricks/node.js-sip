@@ -150,6 +150,38 @@ if (cfg.username && cfg.password && cfg.server) {
             timeout: { maxRetries: 1, giveUp: { state: 'main' } },
         };
     }
+    // Multi-digit collection: caller types an account number, # submits.
+    // On submit we speak the digits back via flite TTS, then return to main.
+    const confirmCache = new Map();
+    function confirmCollected(raw) {
+        const collected = String(raw).replace(/[^0-9#*]/g, '');
+        if (!collected) { ivr.goto('main'); return; }
+        let file = confirmCache.get(collected);
+        if (!file) {
+            // Spell out digits so TTS says each one, not a giant number.
+            const spoken = collected.split('').join(' ');
+            const tmpWav = path.join(require('os').tmpdir(), `confirm-${collected}.wav`);
+            const tmpUlaw = path.join(require('os').tmpdir(), `confirm-${collected}.ulaw`);
+            try {
+                require('child_process').execFileSync('flite', ['-voice', 'awb', '-o', tmpWav, '-t', `You entered ${spoken}. `], { stdio: 'ignore' });
+                require('child_process').execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', tmpWav, '-af', 'highpass=f=120,lowpass=f=3600,loudnorm=I=-18:TP=-2:LRA=7', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_mulaw', '-f', 'mulaw', tmpUlaw], { stdio: 'ignore' });
+                try { require('fs').unlinkSync(tmpWav); } catch (e) {}
+                confirmCache.set(collected, tmpUlaw);
+                file = tmpUlaw;
+            } catch (e) {
+                console.error('TTS confirmation failed:', e && e.message);
+                ivr.goto('main');
+                return;
+            }
+        }
+        media.setAudioFile(file);
+        // Raw ulaw is 8 kHz mono (1 byte/sample): duration = bytes / 8 ms.
+        let ms = 600;
+        try { ms = require('fs').statSync(file).size / 8 + 400; } catch (e) {}
+        setTimeout(() => {
+            if (dialog) ivr.goto('main');
+        }, ms);
+    }
     const ivr = new SIP.IvrFlow({
         initial: 'main',
         log: (kind, ctx) => console.log(JSON.stringify({ event: kind, ...ctx })),
@@ -170,7 +202,13 @@ if (cfg.username && cfg.password && cfg.server) {
             sales: submenu(),
             support: submenu(),
             billing: submenu(),
-            accounting: submenu(),
+            accounting: {
+                prompt: 'accounting',
+                collect: { max: 12, interDigitMs: 4000, terminate: '#' },
+                digits: {
+                    '0': { hangup: 'goodbye' },
+                },
+            },
             help: {
                 prompt: 'help',
                 digits: {
@@ -202,10 +240,13 @@ if (cfg.username && cfg.password && cfg.server) {
                 sendBye();
             },
         },
+        onSubmit: undefined,
     });
-    for (const key of ['sales', 'support', 'billing', 'accounting']) {
+    for (const key of ['sales', 'support', 'billing']) {
         ivr.states[key].prompt = key;
     }
+    // Multi-digit collection submit: confirm by speaking the digits back.
+    ivr.states.accounting.onSubmit = (collected) => confirmCollected(collected);
 
     // Callcentric's load-balanced edges rotate nonces per attempt and can burn
     // the stale-nonce retry budget. A failed registration must NOT be fatal:

@@ -25,6 +25,6 @@ generate main "Thanks for calling. For sales, press 1. For technical support, pr
 generate sales "You have reached sales. An agent will be with you shortly. Press pound to return to the main menu, or zero to hang up."
 generate support "You have reached technical support. Please hold and the next available technician will answer. Press pound to return to the main menu, or zero to hang up."
 generate billing "You have reached billing. For automated balance information, stay on the line. Press pound to return to the main menu, or zero to hang up."
-generate accounting "You have reached accounting. For invoice questions, please have your account number ready. Press pound to return to the main menu, or zero to hang up."
+generate accounting "To continue, please enter your account number followed by the pound sign, or press zero to hang up."
 generate help "You requested help. From the main menu, press 1 for sales, 2 for support, 3 for billing, or 4 for accounting. Press pound to return to the main menu at any time."
 generate invalid "I'm sorry, that entry was not recognized. Please try again, or press pound for the main menu."
