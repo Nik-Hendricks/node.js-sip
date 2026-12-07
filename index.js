@@ -1,6 +1,7 @@
 //Nik Hendricks 10/13/23
 const SIP = require('./SIP')
 const utils = require('./utils')
+const debug = require('./utils_debug')
 const SDPParser = require('./SDP')
 const RTP = require('./RTP')
 
@@ -253,7 +254,7 @@ class VOIP{
                 var c = null;            
                 for(var i = mg.length - 1; i >= 0; i--){
                     if(mg[i].callback !== undefined){
-                        console.log('callback found')
+                        debug.sip('callback found')
                         c = mg[i].callback;
                         break;
                     }
@@ -296,7 +297,7 @@ class VOIP{
 
             let cb = check_for_callbacks(tag, branch);
             if(cb == undefined){
-                console.log('no callback')
+                debug.sip('no callback')
                 if(user_agent_type == 'client'){
                     if(this.transparent == true){
                         client_callback({type:res.method || res.statusCode, message:res})
@@ -489,12 +490,12 @@ class VOIP{
     uas_responses(msg, client_callback){
         var res = SIP.Parser.parse(msg.toString());
         var type = res.method || res.statusCode;
-        console.log('UAS RESPONSES > client_callback')
+        debug.sip('UAS RESPONSES > client_callback')
         client_callback({type:type, message:res})
     }
 
     uas_handle_registration(msg, client_callback){
-        console.log('uas_handle_registration')
+        debug.sip('uas_handle_registration')
         var parsed_headers = SIP.Parser.ParseHeaders(msg.headers);
         const request_uri = msg.requestUri;
         let client_username = parsed_headers.Contact.contact.username;
@@ -564,7 +565,7 @@ class VOIP{
     }
 
     uas_handle_invite(msg, client_callback){
-        console.log('uas_handle_invite')
+        debug.sip('uas_handle_invite')
         let root_invite_headers = SIP.Parser.ParseHeaders(msg.headers);
         const request_uri = msg.requestUri;
         let auth_valid = true;
@@ -837,7 +838,7 @@ class VOIP{
     }
 
     uas_handle_subscribe(msg, client_callback){
-        console.log('uas_handle_subscribe')
+        debug.sip('uas_handle_subscribe')
         let parsed_headers = SIP.Parser.ParseHeaders(msg.headers);
         this.server_send(SIP.Builder.SIPMessageObject({
             isResponse: true,

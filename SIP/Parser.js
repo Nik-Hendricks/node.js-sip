@@ -1,3 +1,4 @@
+const debug = require('../utils_debug')
 const HeaderParser = {
     parse: (headers) => {
         // NOTE if you specify a key within the header object, the function will automatically return just the value of that key if it exists.
@@ -252,9 +253,9 @@ const SIPHeaderParser = {
         var headers = msg.split('\r\n').map((h) => {return {[h.split(":")[0]]: h.slice(h.indexOf(":") + 1).trim()}}).filter((h) => {return Object.keys(h)[0] !== "" && Object.keys(h)[0].indexOf("SIP/2.0") == -1});
         //determine all header parameter names
         var headerNames = headers.map((h) => {
-            console.log(h);
+            debug.sip(h);
         });
-        console.log(headerNames);
+        debug.sip(headerNames);
         return headers;
     },
 }

@@ -148,20 +148,31 @@ class Session{
         this.outbound_socket = socket;
         const targetIp = parsed_sdp.ip;
         const targetPort = parsed_sdp.port;
+        // Pre-allocate the packet once; only the payload window changes per
+        // packet. Avoids a 12+N byte allocation plus a byte-at-a-time copy
+        // 50x/sec/call.
+        const payloadSize = 160;
+        const payload = Buffer.allocUnsafe(payloadSize);
+        const packet = Buffer.allocUnsafe(12 + payload.length);
+        packet[0] = 0x80;
+        packet[1] = 0;
+        packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
         const sendOne = () => {
             if (!this.outbound_socket || !Buffer.isBuffer(audio) || audio.length === 0) return;
-            const payloadSize = 160;
-            const payload = Buffer.allocUnsafe(payloadSize);
-            for (let i = 0; i < payloadSize; i++) {
-                payload[i] = audio[(this.outbound_offset + i) % audio.length];
+            // Copy the audio window for this packet (handles wraparound with two
+            // bulk copies instead of a per-byte loop).
+            const off = this.outbound_offset;
+            const end = off + payloadSize;
+            if (end <= audio.length) {
+                audio.copy(payload, 0, off, end);
+            } else {
+                const first = audio.length - off;
+                audio.copy(payload, 0, off, audio.length);
+                audio.copy(payload, first, 0, end - audio.length);
             }
-            this.outbound_offset = (this.outbound_offset + payloadSize) % audio.length;
-            const packet = Buffer.allocUnsafe(12 + payload.length);
-            packet[0] = 0x80;
-            packet[1] = 0;
+            this.outbound_offset = end % audio.length;
             packet.writeUInt16BE(this.outbound_seq & 0xffff, 2);
             packet.writeUInt32BE(this.outbound_timestamp >>> 0, 4);
-            packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
             payload.copy(packet, 12);
             try { socket.send(packet, 0, packet.length, targetPort, targetIp); } catch (e) { /* ignore */ }
             this.outbound_seq = (this.outbound_seq + 1) & 0xffff;
@@ -255,7 +266,7 @@ class Session{
 
         console.log(`[RTP] outbound target=${parsed_sdp.ip}:${parsed_sdp.port} codec=${selected_codec.name} audio=${this.audio_file}`);
         let ffmpeg = spawn('ffmpeg', args, {stdio: ['ignore', 'ignore', 'pipe']});
-        ffmpeg.stderr.on('data', (data) => { console.error(`stderr: ${data.toString().trim()}`); });
+        ffmpeg.stderr.on('data', (data) => { if (process.env.SIP_DEBUG) console.error('ffmpeg:', data.toString().trim()); });
         this.ffmpeg = ffmpeg;
         this._outboundProcess = ffmpeg;
         if (this.ffmpeg && typeof this.ffmpeg.unref === 'function') this.ffmpeg.unref();
