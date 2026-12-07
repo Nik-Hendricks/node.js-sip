@@ -302,6 +302,13 @@ class Session{
 
         console.log(`[RTP] outbound target=${parsed_sdp.ip}:${parsed_sdp.port} codec=${selected_codec.name} audio=${this.audio_file}`);
         let ffmpeg = spawn('ffmpeg', args, {stdio: ['ignore', 'ignore', 'pipe']});
+        // Without an 'error' listener a missing/broken ffmpeg binary crashes
+        // the process (uncaught 'error' event). Report it as a session error
+        // instead; inbound media keeps working regardless.
+        ffmpeg.on('error', (err) => {
+            console.error('[RTP] ffmpeg spawn failed:', err && err.message ? err.message : err);
+            if (this.callback) this.callback({type: 'SESSION_ERROR', error: err});
+        });
         ffmpeg.stderr.on('data', (data) => { if (process.env.SIP_DEBUG) console.error('ffmpeg:', data.toString().trim()); });
         this.ffmpeg = ffmpeg;
         if (this.ffmpeg && typeof this.ffmpeg.unref === 'function') this.ffmpeg.unref();
