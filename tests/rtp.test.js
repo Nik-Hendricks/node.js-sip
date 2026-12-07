@@ -168,3 +168,96 @@ test('Session decodes DTMF when remote SDP negotiates a different telephone-even
   manager.remove_session('rtp-remote-pt-test');
   socket.close();
 });
+
+// --- raw .ulaw outbound honors the negotiated G.711 codec ---
+
+const path = require('node:path');
+const G711 = require('../AUDIO/G711.js');
+const ULAW_FILE = path.join(__dirname, '..', 'sounds', 'test.ulaw');
+
+function remoteSdpFor(port, pt, codecName) {
+  return [
+    'v=0', 'o=z 0 1 IN IP4 127.0.0.1', 's=z', 'c=IN IP4 127.0.0.1', 't=0 0',
+    `m=audio ${port} RTP/AVP ${pt}`,
+    `a=rtpmap:${pt} ${codecName}/8000`,
+  ].join('\n');
+}
+
+function capturePackets(port, count, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4');
+    const packets = [];
+    const timer = setTimeout(() => { socket.close(); resolve(packets); }, timeoutMs);
+    socket.on('message', (msg) => {
+      packets.push(msg);
+      if (packets.length >= count) {
+        clearTimeout(timer);
+        socket.close();
+        resolve(packets);
+      }
+    });
+    socket.bind(port, '127.0.0.1');
+  });
+}
+
+test('Raw ulaw outbound passes PCMU through with the negotiated payload type', async () => {
+  // Capture on an ephemeral port; the session's "remote" SDP points at it.
+  const probe = dgram.createSocket('udp4');
+  await new Promise((resolve) => probe.bind(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  probe.close();
+
+  const session = new RTP.Session({
+    call_id: 'raw-pcmu-test',
+    sdp: remoteSdpFor(port, 0, 'PCMU'),
+    audio_file: ULAW_FILE,
+    callback: () => {},
+  });
+  session.start();
+
+  const packets = await capturePackets(port, 3, 500);
+  session.stop();
+
+  assert.ok(packets.length >= 1, 'expected outbound packets');
+  const source = require('node:fs').readFileSync(ULAW_FILE);
+  for (const pkt of packets.slice(0, 3)) {
+    assert.strictEqual(pkt[0], 0x80);
+    assert.strictEqual(pkt[1] & 0x7f, 0, 'payload type should be the negotiated PCMU PT');
+    // PCMU passthrough: first packet payload must equal the source file bytes.
+    assert.ok(pkt.length >= 12 + 160);
+    assert.ok(pkt.slice(12, 12 + 160).equals(source.slice(0, 160)), 'PCMU payload must pass through untranscoded');
+    break;
+  }
+});
+
+test('Raw ulaw outbound transcodes to A-law when the provider negotiates PCMA', async () => {
+  const probe = dgram.createSocket('udp4');
+  await new Promise((resolve) => probe.bind(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  probe.close();
+
+  const session = new RTP.Session({
+    call_id: 'raw-pcma-test',
+    sdp: remoteSdpFor(port, 8, 'PCMA'),
+    audio_file: ULAW_FILE,
+    callback: () => {},
+  });
+  session.start();
+
+  const packets = await capturePackets(port, 3, 500);
+  session.stop();
+
+  assert.ok(packets.length >= 1, 'expected outbound packets');
+  const source = require('node:fs').readFileSync(ULAW_FILE);
+  const pkt = packets[0];
+  assert.strictEqual(pkt[0], 0x80);
+  assert.strictEqual(pkt[1] & 0x7f, 8, 'payload type should be the negotiated PCMA PT');
+  assert.ok(pkt.length >= 12 + 160);
+  // Expected A-law bytes: transcode of the source mu-law bytes, computed
+  // independently of the session via the public codec API.
+  const expected = Buffer.alloc(160);
+  for (let i = 0; i < 160; i++) {
+    expected[i] = G711.linear2alaw(G711.ulaw2linear(source[i]));
+  }
+  assert.ok(pkt.slice(12, 12 + 160).equals(expected), 'PCMA payload must be the A-law transcode of the source');
+});

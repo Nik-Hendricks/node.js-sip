@@ -3,6 +3,7 @@ const path = require('path');
 const dgram = require('dgram');
 const { spawn } = require('child_process');
 const Parser = require('../SDP').Parser;
+const G711 = require('../AUDIO/G711.js');
 
 class Session{
     constructor(props){
@@ -136,7 +137,7 @@ class Session{
         this.outbound_send_count = 0;
     }
 
-    _startRawOutbound(parsed_sdp){
+    _startRawOutbound(parsed_sdp, g711_codec){
         let audio;
         try { audio = fs.readFileSync(this.audio_file); } catch (e) {
             console.error('Unable to read raw uLaw media data:', e && e.message ? e.message : e);
@@ -146,6 +147,12 @@ class Session{
         if (!Buffer.isBuffer(audio) || audio.length === 0) {
             console.error('Raw uLaw media file is empty:', this.audio_file);
             return;
+        }
+        // Honor the negotiated G.711 codec: PCMA providers get A-law bytes
+        // (transcoded in pure JS, no ffmpeg); PCMU passes through 1:1.
+        const wants_pcma = g711_codec && String(g711_codec.name).toUpperCase() === 'PCMA';
+        if (wants_pcma) {
+            G711.transcode(audio, 'ulaw', 'alaw');
         }
         this.outbound_offset = 0;
         this.outbound_packet_count = 0;
@@ -166,7 +173,8 @@ class Session{
         const payload = Buffer.allocUnsafe(payloadSize);
         const packet = Buffer.allocUnsafe(12 + payload.length);
         packet[0] = 0x80;
-        packet[1] = 0;
+        // RTP payload type from the negotiated SDP (default 0 = PCMU).
+        packet[1] = g711_codec ? (parseInt(g711_codec.id, 10) & 0x7f) : 0;
         packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
         const sendOne = () => {
             if (!this.outbound_socket || !Buffer.isBuffer(audio) || audio.length === 0) return;
@@ -198,6 +206,8 @@ class Session{
             target: `${targetIp}:${targetPort}`,
             rtcp: this.outbound_rtcp_port,
             audio: this.audio_file,
+            codec: g711_codec ? String(g711_codec.name).toUpperCase() : 'PCMU',
+            payload_type: packet[1],
             bytes: Buffer.isBuffer(audio) ? audio.length : 0,
         });
         if (typeof this.outbound_interval?.unref === 'function') this.outbound_interval.unref();
@@ -223,6 +233,20 @@ class Session{
         }
     }
 
+    // Pick the G.711 codec the remote SDP negotiated for our raw .ulaw
+    // media: PCMU passes through 1:1; PCMA is transcoded in pure JS.
+    // Prefers PCMU; returns null when the SDP has no G.711 at all (the
+    // raw path then falls back to PT 0, as it always has).
+    _pickG711Codec(codecs){
+        let pcma = null;
+        for (const codec of codecs) {
+            const name = String(codec.name || '').toUpperCase();
+            if (name === 'PCMU' || name === 'ULAW' || name === 'MU') return codec;
+            if (!pcma && (name === 'PCMA' || name === 'ALAW')) pcma = codec;
+        }
+        return pcma;
+    }
+
     _spawnOutbound(){
         this._killOutboundSync();
 
@@ -234,8 +258,9 @@ class Session{
             }
             const rtcpMatch = this.sdp.match(/a=rtcp:(\d+)/i);
             this.outbound_rtcp_port = rtcpMatch ? parseInt(rtcpMatch[1],10) : parsed_sdp.port + 1;
-            this._startRawOutbound(parsed_sdp);
-            return {type: 'SESSION_OUTBOUND_STARTED', remote_ip: parsed_sdp.ip, remote_port: parsed_sdp.port, codec: 'PCMU', audio_file: this.audio_file};
+            const g711_codec = this._pickG711Codec(parsed_sdp.codecs);
+            this._startRawOutbound(parsed_sdp, g711_codec);
+            return {type: 'SESSION_OUTBOUND_STARTED', remote_ip: parsed_sdp.ip, remote_port: parsed_sdp.port, codec: g711_codec ? String(g711_codec.name).toUpperCase() : 'PCMU', audio_file: this.audio_file};
         }
 
         let parsed_sdp;
