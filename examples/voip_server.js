@@ -127,6 +127,86 @@ if (cfg.username && cfg.password && cfg.server) {
     let statsTimer = null;
     let provider = null;
 
+    // IVR menu state machine over the provider path: 1-4 sub-menus, * help,
+    // # back to main, 0 hangs up (BYE), silence re-prompts then hangs up.
+    const PROMPTS = {
+        main: path.join(__dirname, 'ivr_prompts', 'main.ulaw'),
+        sales: path.join(__dirname, 'ivr_prompts', 'sales.ulaw'),
+        support: path.join(__dirname, 'ivr_prompts', 'support.ulaw'),
+        billing: path.join(__dirname, 'ivr_prompts', 'billing.ulaw'),
+        accounting: path.join(__dirname, 'ivr_prompts', 'accounting.ulaw'),
+        help: path.join(__dirname, 'ivr_prompts', 'help.ulaw'),
+        invalid: path.join(__dirname, 'ivr_prompts', 'invalid.ulaw'),
+    };
+    function submenu() {
+        return {
+            prompt: null,
+            digits: {
+                '#': { state: 'main' },
+                '*': { state: 'main' },
+                '0': { hangup: 'goodbye' },
+                default: { state: 'main' },
+            },
+            timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+        };
+    }
+    const ivr = new SIP.IvrFlow({
+        initial: 'main',
+        log: (kind, ctx) => console.log(JSON.stringify({ event: kind, ...ctx })),
+        states: {
+            main: {
+                prompt: 'main',
+                digits: {
+                    '1': { state: 'sales' },
+                    '2': { state: 'support' },
+                    '3': { state: 'billing' },
+                    '4': { state: 'accounting' },
+                    '*': { state: 'help' },
+                    '0': { hangup: 'goodbye' },
+                    default: { state: 'invalid' },
+                },
+                timeout: { ms: 15000, maxRetries: 2, giveUp: { hangup: 'timeout' } },
+            },
+            sales: submenu(),
+            support: submenu(),
+            billing: submenu(),
+            accounting: submenu(),
+            help: {
+                prompt: 'help',
+                digits: {
+                    '#': { state: 'main' },
+                    '*': { state: 'main' },
+                    '0': { hangup: 'goodbye' },
+                    default: { state: 'invalid' },
+                },
+                timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+            },
+            invalid: {
+                prompt: 'invalid',
+                digits: {
+                    '#': { state: 'main' },
+                    '*': { state: 'main' },
+                    '0': { hangup: 'goodbye' },
+                    default: { state: 'main' },
+                },
+                timeout: { maxRetries: 0, giveUp: { state: 'main' } },
+            },
+        },
+        callbacks: {
+            play: (stateName) => {
+                const file = PROMPTS[stateName];
+                if (file) media.setAudioFile(file);
+            },
+            hangup: () => {
+                console.log('IVR requested hangup');
+                sendBye();
+            },
+        },
+    });
+    for (const key of ['sales', 'support', 'billing', 'accounting']) {
+        ivr.states[key].prompt = key;
+    }
+
     // Callcentric's load-balanced edges rotate nonces per attempt and can burn
     // the stale-nonce retry budget. A failed registration must NOT be fatal:
     // schedule a retry with backoff so the PBX self-heals and stays reachable.
@@ -178,13 +258,17 @@ if (cfg.username && cfg.password && cfg.server) {
         }, 1500);
     }
 
-    // DTMF hangup digits: pressing 0 (configurable) hangs the call up.
+    // DTMF: hangup digits send a BYE; everything else drives the IVR menu.
     media.dtmf((event) => {
         if (!event || event.end !== true) return;
         console.log('PBX DTMF:', event.digit);
         if (cfg.hangupDigits.has(String(event.digit))) {
             console.log('PBX HANGUP DIGIT — sending BYE');
             sendBye();
+            return;
+        }
+        if (dialog) {
+            ivr.feed(event.digit);
         }
     });
 
@@ -217,15 +301,23 @@ if (cfg.username && cfg.password && cfg.server) {
                 local_tag: d.dialog.local_tag,
             };
             console.log('PBX INCOMING_CALL from', h.From && h.From.contact && h.From.contact.username);
-            // Repoint media at the provider and restart the prompt from the top.
+            // Repoint media at the provider; IVR starts the main prompt, and the
+            // ACK handler restarts it from the top so the caller never hears the
+            // prompt start mid-word.
             media.setRemoteSdp(d.dialog.remote_sdp);
-            media.setAudioFile(path.join(__dirname, 'ivr_prompts', 'main.ulaw'));
+            media.setAudioFile(PROMPTS.main);
+            ivr.start();
             statsTimer = setInterval(() => {
-                console.log(JSON.stringify({ event: 'media_stats', inbound: media.rtpStats(), outbound: media.outboundStats() }));
+                console.log(JSON.stringify({ event: 'media_stats', state: ivr.state, inbound: media.rtpStats(), outbound: media.outboundStats() }));
             }, 3000);
+        } else if (d.type === 'ACK') {
+            console.log('PBX ACK received — resyncing prompt to start');
+            const file = PROMPTS[ivr.state || 'main'];
+            if (file) media.setAudioFile(file);
         } else if (d.type === 'BYE') {
             console.log('PBX remote BYE received');
             dialog = null;
+            ivr.stop();
             if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
             try { media.stop_outbound(); } catch (e) {}
         }
