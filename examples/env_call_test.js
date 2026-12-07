@@ -99,6 +99,12 @@ let statsTimer = null;
 let answeredAt = 0;
 
 function sendBye(dialog){
+  // Callcentric routes in-dialog requests by Request-URI user: it must be the
+  // remote target the provider issued (its INVITE Contact user), not the caller
+  // URI or our registered user, or the edge answers 404 "Not here".
+  const ruriUser = dialog.inviteContact ? dialog.inviteContact.username : dialog.remote_username;
+  const ruriHost = dialog.inviteContact ? dialog.inviteContact.host : dialog.remote_ip;
+  const ruriPort = dialog.inviteContact && dialog.inviteContact.port ? dialog.inviteContact.port : dialog.remote_port;
   // We are the callee leg: From is us (our dialog tag), To is the caller (their tag).
   const byeHeaders = {
     'Via': { uri: { ip: cfg.localIp, port: client.transport.port }, branch: SIP.Builder.generateBranch() },
@@ -111,13 +117,13 @@ function sendBye(dialog){
   client.server_send(
     SIP.Builder.SIPMessageObject({
       method: 'BYE',
-      requestUri: `sip:${dialog.remote_username}@${dialog.remote_ip}:${dialog.remote_port}`,
+      requestUri: `sip:${ruriUser}@${ruriHost}${ruriPort ? ':' + ruriPort : ''}`,
       headers: byeHeaders,
     }),
-    dialog.remote_ip,
-    dialog.remote_port
+    ruriHost,
+    ruriPort
   );
-  console.log('BYE sent');
+  console.log('BYE sent ruri=sip:' + ruriUser + '@' + ruriHost);
   setTimeout(() => finish(0), 2000);
 }
 
@@ -192,6 +198,10 @@ client = new VOIP({
             const remote_username = headers.To && headers.To.contact ? headers.To.contact.username : cfg.target;
             const remote_host = headers.To && headers.To.contact ? headers.To.contact.ip : cfg.server;
             const remote_uri = `sip:${remote_username}@${remote_host}`;
+            // In-dialog BYE Request-URI must use the provider's Contact user (the
+            // remote target they issued); their edge routes in-dialog requests by
+            // that user and answers 404 "Not here" for anything else.
+            const bye_uri = contact ? `sip:${contact.username}@${contact.ip}${contact.port ? ':' + contact.port : ''}` : remote_uri;
             // Point the RTP session's outbound stream at the provider's media address
             // from the 200 OK SDP; without this we never send audio and the far side
             // tears the call down after its media timeout.
@@ -233,13 +243,13 @@ client = new VOIP({
                 client.server_send(
                   SIP.Builder.SIPMessageObject({
                     method: 'BYE',
-                    requestUri: remote_uri,
+                    requestUri: bye_uri,
                     headers: byeHeaders,
                   }),
                   ip,
                   port
                 );
-                console.log('BYE sent');
+                console.log('BYE sent ruri=' + bye_uri);
                 // Give the far side a moment to acknowledge, then exit cleanly.
                 setTimeout(() => finish(0), 2000);
               }, cfg.hangupAfterMs);
@@ -259,6 +269,12 @@ client = new VOIP({
     // our advertised SDP port). The 200 OK for our outbound INVITE carries the
     // authoritative media address; repoint there only.
     const dialog = event.dialog;
+    // Capture the provider's INVITE Contact: Callcentric expects it as the
+    // Request-URI user of our in-dialog BYE (see sendBye).
+    const inviteHeaders = event.message && event.message.headers ? SIP.Parser.ParseHeaders(event.message.headers) : null;
+    if (inviteHeaders && inviteHeaders.Contact && inviteHeaders.Contact.contact) {
+      dialog.inviteContact = { username: inviteHeaders.Contact.contact.username, host: inviteHeaders.Contact.contact.ip, port: inviteHeaders.Contact.contact.port };
+    }
     console.log('Inbound call answered via provider self-loop from ' + dialog.remote_username);
     answeredAt = Date.now();
     statsTimer = setInterval(() => {

@@ -33,6 +33,7 @@ class Session{
         this.outbound_source = null;
         this.received_packets = 0;
         this.received_bytes = 0;
+        this.received_payload_types = new Map();
         this.last_packet_at = null;
         this.on_packet = null;
         this._last_dtmf_end = null;
@@ -147,20 +148,31 @@ class Session{
         this.outbound_socket = socket;
         const targetIp = parsed_sdp.ip;
         const targetPort = parsed_sdp.port;
+        // Pre-allocate the packet once; only the payload window changes per
+        // packet. Avoids a 12+N byte allocation plus a byte-at-a-time copy
+        // 50x/sec/call.
+        const payloadSize = 160;
+        const payload = Buffer.allocUnsafe(payloadSize);
+        const packet = Buffer.allocUnsafe(12 + payload.length);
+        packet[0] = 0x80;
+        packet[1] = 0;
+        packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
         const sendOne = () => {
             if (!this.outbound_socket || !Buffer.isBuffer(audio) || audio.length === 0) return;
-            const payloadSize = 160;
-            const payload = Buffer.allocUnsafe(payloadSize);
-            for (let i = 0; i < payloadSize; i++) {
-                payload[i] = audio[(this.outbound_offset + i) % audio.length];
+            // Copy the audio window for this packet (handles wraparound with two
+            // bulk copies instead of a per-byte loop).
+            const off = this.outbound_offset;
+            const end = off + payloadSize;
+            if (end <= audio.length) {
+                audio.copy(payload, 0, off, end);
+            } else {
+                const first = audio.length - off;
+                audio.copy(payload, 0, off, audio.length);
+                audio.copy(payload, first, 0, end - audio.length);
             }
-            this.outbound_offset = (this.outbound_offset + payloadSize) % audio.length;
-            const packet = Buffer.allocUnsafe(12 + payload.length);
-            packet[0] = 0x80;
-            packet[1] = 0;
+            this.outbound_offset = end % audio.length;
             packet.writeUInt16BE(this.outbound_seq & 0xffff, 2);
             packet.writeUInt32BE(this.outbound_timestamp >>> 0, 4);
-            packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
             payload.copy(packet, 12);
             try { socket.send(packet, 0, packet.length, targetPort, targetIp); } catch (e) { /* ignore */ }
             this.outbound_seq = (this.outbound_seq + 1) & 0xffff;
@@ -254,12 +266,34 @@ class Session{
 
         console.log(`[RTP] outbound target=${parsed_sdp.ip}:${parsed_sdp.port} codec=${selected_codec.name} audio=${this.audio_file}`);
         let ffmpeg = spawn('ffmpeg', args, {stdio: ['ignore', 'ignore', 'pipe']});
-        ffmpeg.stderr.on('data', (data) => { console.error(`stderr: ${data.toString().trim()}`); });
+        ffmpeg.stderr.on('data', (data) => { if (process.env.SIP_DEBUG) console.error('ffmpeg:', data.toString().trim()); });
         this.ffmpeg = ffmpeg;
         this._outboundProcess = ffmpeg;
         if (this.ffmpeg && typeof this.ffmpeg.unref === 'function') this.ffmpeg.unref();
 
         return {type: 'SESSION_OUTBOUND_STARTED', remote_ip: parsed_sdp.ip, remote_port: parsed_sdp.port, codec: selected_codec.name, audio_file: this.audio_file};
+    }
+
+    // Stop outbound media (prompt playback / RTP streamer) while KEEPING the
+    // inbound listener socket open, so the session can serve the next call
+    // without rebinding. stop() tears everything down; this is the between-calls
+    // variant used by PBX examples that reuse one session across calls.
+    stop_outbound(){
+        if (this.ffmpeg && typeof this.ffmpeg.pid === 'number') {
+            try { process.kill(this.ffmpeg.pid, 'SIGKILL'); } catch (e) { /* ignore */ }
+        }
+        if (this.ffmpeg) {
+            try { if (this.ffmpeg.stdout) this.ffmpeg.stdout.destroy(); } catch (e) { /* ignore */ }
+            try { if (this.ffmpeg.stderr) this.ffmpeg.stderr.destroy(); } catch (e) { /* ignore */ }
+            try { this.ffmpeg.unref(); } catch (e) { /* ignore */ }
+        }
+        this.ffmpeg = null;
+        this._outboundProcess = null;
+        if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
+        if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
+        this.outbound_socket = null;
+        this.outbound_offset = 0;
+        this.outbound_send_count = 0;
     }
 
     stop(){
@@ -311,6 +345,7 @@ class Session{
             received_packets: this.received_packets,
             received_bytes: this.received_bytes,
             last_packet_at: this.last_packet_at,
+            received_payload_types: Object.fromEntries(this.received_payload_types),
             listen_ip: this.listen_ip,
             listen_bind_ip: this.listen_bind_ip,
             listen_port: this.listen_port,
@@ -328,24 +363,53 @@ class Session{
         };
     }
     _parseTelephoneEventTypes(sdp){
-        this.telephone_event_payload_types.clear();
+        // Additive: providers may answer with a different telephone-event payload
+        // type than our offer negotiated, and providers may also change it mid-call
+        // (re-INVITE). Union everything we have ever seen so DTMF keeps working.
         if (typeof sdp !== 'string') return;
-        const lines = sdp.split('\n');
-        for (const line of lines) {
-            const listenMatch = line.match(/a=rtpmap:(\d+) telephone-event\//i);
-            if (listenMatch) this.telephone_event_payload_types.add(parseInt(listenMatch[1], 10));
+        const re = /a=rtpmap:(\d+)\s+telephone-event\//gi;
+        let m;
+        while ((m = re.exec(sdp)) !== null) {
+            this.telephone_event_payload_types.add(parseInt(m[1], 10));
         }
+    }
+
+    setRemoteSdp(new_sdp){
+        if (typeof new_sdp !== 'string' || !new_sdp.trim()) {
+            return this.update(this.sdp);
+        }
+        this._parseTelephoneEventTypes(new_sdp);
+        this._dtmf_sdp_cache = null;
+        return this.update(new_sdp);
     }
 
     _handleRtpPacket(msg, rinfo){
         if (!Buffer.isBuffer(msg) || msg.length < 16) return;
+        // Payload-type histogram of everything we receive: tells us whether the
+        // provider sends RFC 2833 at all, and under which payload type.
+        {
+            const pt = msg[1] & 0x7f;
+            this.received_payload_types.set(pt, (this.received_payload_types.get(pt) || 0) + 1);
+        }
+        // Lazily absorb any telephone-event payload types the current remote SDP
+        // declares, so a direct `session.sdp = ...` assignment or a mid-call
+        // re-INVITE with a different PT still decodes.
+        if (this.sdp !== this._dtmf_sdp_cache) {
+            this._dtmf_sdp_cache = this.sdp;
+            this._parseTelephoneEventTypes(this.sdp);
+        }
         const pt = msg[1] & 0x7f;
         if (!this.telephone_event_payload_types.has(pt)) return;
 
-        const eventCode = msg[12];
-        const endBit = (msg[13] & 0x80) !== 0;
-        const volume = msg[13] & 0x3f;
-        const duration = (msg[14] << 8) | msg[15];
+        // RFC 3550 header: CC field adds 4 bytes of CSRC before the payload.
+        const cc = msg[0] & 0x0f;
+        const payloadOffset = 12 + cc * 4;
+        if (msg.length < payloadOffset + 4) return;
+
+        const eventCode = msg[payloadOffset];
+        const endBit = (msg[payloadOffset + 1] & 0x80) !== 0;
+        const volume = msg[payloadOffset + 1] & 0x3f;
+        const duration = (msg[payloadOffset + 2] << 8) | msg[payloadOffset + 3];
         const seq = (msg[2] << 8) | msg[3];
         const event = {
             type: 'DTMF',
@@ -376,7 +440,8 @@ class Session{
             this._last_dtmf_end = {signature, time: now};
             this.dtmf_events.push(event);
             if (typeof this.on_dtmf === 'function') {
-                try { this.on_dtmf(event); } catch (e) {}
+                // Do NOT swallow: a broken app callback must be visible, not silent.
+                this.on_dtmf(event);
             }
         }
     }

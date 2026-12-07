@@ -60,15 +60,16 @@ for (const key of required) {
 
 const PROMPTS = {
   main: path.join(__dirname, 'ivr_prompts', 'main.ulaw'),
-  1: path.join(__dirname, 'ivr_prompts', 'sales.ulaw'),
-  2: path.join(__dirname, 'ivr_prompts', 'support.ulaw'),
-  3: path.join(__dirname, 'ivr_prompts', 'billing.ulaw'),
-  4: path.join(__dirname, 'ivr_prompts', 'accounting.ulaw'),
-  '*': path.join(__dirname, 'ivr_prompts', 'help.ulaw'),
+  sales: path.join(__dirname, 'ivr_prompts', 'sales.ulaw'),
+  support: path.join(__dirname, 'ivr_prompts', 'support.ulaw'),
+  billing: path.join(__dirname, 'ivr_prompts', 'billing.ulaw'),
+  accounting: path.join(__dirname, 'ivr_prompts', 'accounting.ulaw'),
+  help: path.join(__dirname, 'ivr_prompts', 'help.ulaw'),
   invalid: path.join(__dirname, 'ivr_prompts', 'invalid.ulaw'),
 };
 
 const callId = 'ivr-env-test-' + Date.now();
+const bootTime = Date.now();
 const rtpSession = (new RTP.SessionManager()).new_session({
   call_id: callId,
   sdp: [
@@ -89,21 +90,96 @@ const rtpSession = (new RTP.SessionManager()).new_session({
     }
   },
 });
+
+function playPromptFor(stateName) {
+  // Play the prompt for a flow state when its ulaw file exists. Hangup route
+  // names (e.g. 'goodbye'/'timeout') have no file; stay silent then hang up.
+  const file = PROMPTS[stateName];
+  if (file && fs.existsSync(file)) {
+    rtpSession.setAudioFile(file);
+  }
+}
+
+// The IVR is driven by SIP.IvrFlow, a declarative state machine:
+//  main: 1-4 sub-menus, * help, 0 goodbye, silence -> re-prompt then hang up
+const ivr = new SIP.IvrFlow({
+  initial: 'main',
+  log: (kind, ctx) => console.log(JSON.stringify({ event: kind, ...ctx })),
+  states: {
+    main: {
+      prompt: 'main',
+      digits: {
+        '1': { state: 'sales' },
+        '2': { state: 'support' },
+        '3': { state: 'billing' },
+        '4': { state: 'accounting' },
+        '*': { state: 'help' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'invalid' },
+      },
+      timeout: { ms: 12000, maxRetries: 2, giveUp: { hangup: 'timeout' } },
+    },
+    sales:      submenu(),
+    support:    submenu(),
+    billing:    submenu(),
+    accounting: submenu(),
+    help: {
+      prompt: 'help',
+      digits: {
+        '#': { state: 'main' },
+        '*': { state: 'main' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'invalid' },
+      },
+      timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+    },
+    invalid: {
+      prompt: 'invalid',
+      digits: {
+        '#': { state: 'main' },
+        '*': { state: 'main' },
+        '0': { hangup: 'goodbye' },
+        default: { state: 'main' },
+      },
+      timeout: { maxRetries: 0, giveUp: { state: 'main' } },
+    },
+  },
+  callbacks: {
+    play: (stateName) => {
+      console.log('IVR state:', stateName);
+      playPromptFor(stateName);
+    },
+    hangup: (route) => {
+      console.log('IVR requested hangup via route:', route);
+      hangup();
+    },
+    invalid: (state, digit) => {
+      console.log('IVR invalid digit in state', state + ':', String(digit));
+    },
+  },
+});
+
+function submenu() {
+  return {
+    prompt: null, // filled per-state below from its own key
+    digits: {
+      '#': { state: 'main' },
+      '*': { state: 'main' },
+      '0': { hangup: 'goodbye' },
+      default: { state: 'main' },
+    },
+    timeout: { maxRetries: 1, giveUp: { state: 'main' } },
+  };
+}
+// Submenu prompts: each submenu state plays the prompt registered under its own name.
+for (const key of ['sales', 'support', 'billing', 'accounting']) {
+  ivr.states[key].prompt = key;
+}
+
 rtpSession.dtmf((event) => {
   if (!event || event.end !== true) return;
-  const digit = String(event.digit);
-  console.log('DTMF accepted:', digit);
-
-  if (digit === '0') {
-    console.log('Hangup requested by caller');
-    hangup();
-  } else if (digit === '*' || Object.prototype.hasOwnProperty.call(PROMPTS, digit)) {
-    const state = (digit === '*') ? 'main' : digit;
-    playState(state, digit);
-  } else {
-    console.log('No valid action for DTMF:', digit);
-    rtpSession.setAudioFile(PROMPTS.invalid);
-  }
+  console.log('DTMF accepted:', String(event.digit));
+  ivr.feed(event.digit);
 });
 
 rtpSession.start();
@@ -114,23 +190,7 @@ let answerTime = 0;
 let finished = false;
 let hangupTimer = null;
 let statsTimer = null;
-
-function playState(state, key) {
-  const prompt = PROMPTS[state] || PROMPTS.main;
-  audioState = state;
-  rtpSession.setAudioFile(prompt);
-  console.log('IVR state:', describeState(state), key ? '(pressed ' + key + ')' : '(main menu)');
-}
-
-function describeState(state) {
-  return {
-    '1': 'sales',
-    '2': 'support',
-    '3': 'billing',
-    '4': 'accounting',
-    '*': 'help',
-  }[state] || state;
-}
+let inboundRemote = null; // dialog info for inbound calls, used by hangup()
 
 function makeSdp() {
   return [
@@ -147,8 +207,11 @@ function makeSdp() {
   ].join('\r\n') + '\r\n';
 }
 
+// Module-scope so hangup()/finish() can reach it; create_client() assigns it.
+let client = null;
+
 function create_client(){
-const client = new VOIP({
+client = new VOIP({
   type: 'client',
   auto_ack: false,
   username: cfg.username,
@@ -171,14 +234,43 @@ const client = new VOIP({
     // prompts play to the caller and inbound DTMF can be detected.
     const dialog = event.dialog;
     console.log('INCOMING CALL from ' + dialog.remote_username + ' — answering');
+    inboundRemote = dialog;
+    // Capture dialog identities from the provider's INVITE: an in-dialog BYE
+    // must mirror them (their Call-ID, their tags, and the URIs exactly as
+    // the provider addressed them — From of our BYE is the INVITE's To URI).
+    const inviteHeaders = event.message && event.message.headers ? SIP.Parser.ParseHeaders(event.message.headers) : null;
+    inboundRemote.callId = inviteHeaders ? inviteHeaders['Call-ID'] : undefined;
+    inboundRemote.inviteFrom = inviteHeaders && inviteHeaders.From && inviteHeaders.From.contact
+      ? { username: inviteHeaders.From.contact.username, host: inviteHeaders.From.contact.ip } : null;
+    inboundRemote.inviteTo = inviteHeaders && inviteHeaders.To && inviteHeaders.To.contact
+      ? { username: inviteHeaders.To.contact.username, host: inviteHeaders.To.contact.ip } : null;
+    inboundRemote.inviteCseq = inviteHeaders && inviteHeaders.CSeq ? Number(inviteHeaders.CSeq.count) : null;
+    // The provider's Contact from its INVITE is the remote target Callcentric
+    // expects in the Request-URI of our in-dialog requests (it routes by that
+    // user). Without it, in-dialog BYEs get 404 "Not here".
+    inboundRemote.inviteContact = inviteHeaders && inviteHeaders.Contact && inviteHeaders.Contact.contact
+      ? { username: inviteHeaders.Contact.contact.username, host: inviteHeaders.Contact.contact.ip, port: inviteHeaders.Contact.contact.port } : null;
     if (dialog.remote_sdp && dialog.remote_sdp.indexOf('m=audio') !== -1) {
-      rtpSession.sdp = dialog.remote_sdp;
-      rtpSession.setAudioFile(PROMPTS.main);
+      // setRemoteSdp unions any telephone-event payload types the provider's
+      // SDP negotiates, so RFC 2833 DTMF decodes regardless of PT numbering.
+      rtpSession.setRemoteSdp(dialog.remote_sdp);
+      playPromptFor('main');
+      ivr.start();
       console.log('RTP repointed to caller media; playing main prompt');
     }
     statsTimer = setInterval(() => {
       console.log(JSON.stringify({event: 'media_stats', inbound: rtpSession.rtpStats(), outbound: rtpSession.outboundStats()}));
     }, 3000);
+    return;
+  }
+
+  if (event && event.type === 'ACK') {
+    // The provider ACKed our 200 OK: the dialog is established and media is
+    // now actually flowing. Restart the current prompt from the top so the
+    // caller never hears audio starting mid-prompt.
+    console.log('ACK received — resyncing prompt playback to start');
+    answerTime = answerTime || Date.now();
+    playPromptFor(ivr.state || 'main');
     return;
   }
 
@@ -211,6 +303,9 @@ const client = new VOIP({
             answerTime = Date.now();
             const headers = SIP.Parser.ParseHeaders(response.message.headers);
             const contact = headers.Contact && headers.Contact.contact;
+            // Callcentric routes in-dialog requests by Request-URI user; for an
+            // outbound call the remote target is the provider's Contact user.
+            outboundRemoteContact = contact ? { username: contact.username, ip: contact.ip, port: contact.port } : null;
             const ip = (contact && contact.ip) || cfg.server;
             const port = (contact && contact.port) || cfg.port;
             const to_uri = headers.To && headers.To.contact ? `sip:${headers.To.contact.username}@${headers.To.contact.ip}` : undefined;
@@ -235,7 +330,9 @@ const client = new VOIP({
 
             if (response.message && response.message.body) {
               try {
-                rtpSession.update(response.message.body);
+                // Union the provider's answered telephone-event PTs into our DTMF
+                // decoder before repointing outbound media at them.
+                rtpSession.setRemoteSdp(response.message.body);
               } catch (e) {
                 console.error('Could not update remote media endpoint:', e && e.message ? e.message : e);
               }
@@ -272,35 +369,83 @@ const client = new VOIP({
 
 // The provider DNS-round-robins across edge servers that do not share auth or
 // dialog state; pin one edge for the whole run (same approach as env_call_test).
+// Set SIP_NO_PIN=1 to keep the hostname in Request-URI/To hosts (debugging).
 dns.lookup(cfg.server, (err, address) => {
-  if (!err && address && address !== cfg.server) {
+  if (!err && address && address !== cfg.server && process.env.SIP_NO_PIN !== '1') {
     console.log('Pinned provider ' + cfg.server + ' to ' + address + ' for consistent edge routing');
     cfg.server = address;
   }
   create_client();
 });
 
+let outboundRemoteContact = null;
+
 function hangup(ip, port, headers) {
   if (hangupTimer) clearTimeout(hangupTimer);
-  if (!ip) return;
+  // Callcentric routes in-dialog requests by the Request-URI user: it must be
+  // the remote target the provider itself issued (the contact user from their
+  // INVITE / 200 OK, e.g. "btpsh-xxxx"), not our registered user or the
+  // caller's URI. Anything else gets a 404 "Not here".
+  let ruriUser = null;
+  let ruriHost = ip;
+  let ruriPort = port;
+  let toContact = { username: cfg.target, ip, port };
+  let fromContact = { username: cfg.username, ip: cfg.localIp, port: client.transport.port };
+  let dialogCallId = callId;
+  let toTag = headers && headers.To ? headers.To.tag : undefined;
+  let fromTag = headers && headers.From ? headers.From.tag : undefined;
+
+  if (!ip && inboundRemote) {
+    // Inbound call: remote target = provider's INVITE contact.
+    const c = inboundRemote.inviteContact;
+    if (c && c.username) {
+      ruriUser = c.username;
+      ruriHost = c.host;
+      ruriPort = c.port || 5060;
+    } else {
+      ruriUser = inboundRemote.remote_username || cfg.username;
+      ruriHost = inboundRemote.remote_ip;
+      ruriPort = inboundRemote.remote_port;
+    }
+    if (inboundRemote.callId) dialogCallId = inboundRemote.callId;
+    if (inboundRemote.inviteTo) toTag = inboundRemote.inviteTo.tag || toTag;
+    if (inboundRemote.inviteFrom) fromTag = inboundRemote.inviteFrom.tag || fromTag;
+  } else if (outboundRemoteContact && outboundRemoteContact.username) {
+    ruriUser = outboundRemoteContact.username;
+    ruriHost = outboundRemoteContact.ip || ruriHost;
+    ruriPort = outboundRemoteContact.port || ruriPort;
+  } else {
+    ruriUser = cfg.target;
+  }
+  if (!ruriHost) return;
+
+  const ruri = `sip:${ruriUser}@${ruriHost}${ruriPort ? `:${ruriPort}` : ''}`;
+  console.log(`BYE ruri=${ruri} t=${((Date.now() - bootTime) / 1000).toFixed(1)}s`);
   const byeHeaders = {
     'Via': { uri: { ip: cfg.localIp, port: client.transport.port }, branch: SIP.Builder.generateBranch() },
-    'To': { contact: { username: cfg.target, ip, port }, tag: headers.To.tag },
-    'From': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port }, tag: headers.From.tag },
+    'To': { contact: { username: ruriUser, ip: ruriHost, port: ruriPort }, tag: toTag },
+    'From': { contact: fromContact, tag: fromTag },
     'CSeq': { count: 2, method: 'BYE' },
-    'Call-ID': callId,
+    'Call-ID': dialogCallId,
     'Contact': { contact: { username: cfg.username, ip: cfg.localIp, port: client.transport.port } },
   };
-  client.server_send(
-    SIP.Builder.SIPMessageObject({
-      method: 'BYE',
-      requestUri: 'sip:' + cfg.target + '@' + ip + ':' + port,
-      headers: byeHeaders,
-    }),
-    ip,
-    port
-  );
+  const builtMsg = SIP.Builder.SIPMessageObject({
+    method: 'BYE',
+    requestUri: ruri,
+    headers: byeHeaders,
+    username: cfg.username,
+    password: cfg.password,
+  });
+  try {
+    client.server_send(builtMsg, ruriHost, ruriPort);
+  } catch (e) {
+    console.log(`BYE SEND ERROR: ${e && e.message}`);
+  }
+
   console.log('BYE sent');
+  // Give the provider time to acknowledge, then clean up.
+  const t = setTimeout(() => finish(0), 2500);
+  if (typeof t.unref === 'function') t.unref();
 }
 
 function finish(code) {

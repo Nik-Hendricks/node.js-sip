@@ -1,6 +1,7 @@
 //Nik Hendricks 10/13/23
 const SIP = require('./SIP')
 const utils = require('./utils')
+const debug = require('./utils_debug')
 const SDPParser = require('./SDP')
 const RTP = require('./RTP')
 
@@ -138,14 +139,25 @@ class VOIP{
                 console.log('IVR BEHAVIOR')        
                 let h = {...props.root_invite_headers};
                 h.From.contact.username = `${props.callee_endpoint.endpoint.name}`;
+                let ivr_ep = props.callee_endpoint.endpoint;
+                // DTMF hangup digits for this IVR endpoint (default: '0').
+                let hangup_digits = new Set(
+                    (ivr_ep && ivr_ep.hangup_digits && ivr_ep.hangup_digits.length ? ivr_ep.hangup_digits : ['0'])
+                        .map(String)
+                );
                 let s = this.SessionManager.new_session({
                     call_id: props.root_invite_headers['Call-ID'],
                     sdp: props.root_invite_body,
                     dtmf_callback: (event) => {
                         console.log('IVR DTMF:', event.digit, 'duration:', event.duration);
-                        let ivr = this.IVRManager.items && this.IVRManager.items[props.callee_endpoint.endpoint.name];
-                        if (ivr && typeof ivr.handle_dtmf === 'function') {
-                            // Keep the legacy hook available; it is intentionally a no-op unless explicitly used.
+                        if (hangup_digits.has(String(event.digit))) {
+                            console.log('IVR HANGUP DIGIT PRESSED — tearing down call');
+                            // Stop the prompt audio first, then hang up the call.
+                            this.IVRManager.stop_stream(props.root_invite_headers['Call-ID']);
+                            try { s.stop(); } catch (e) { /* already stopped */ }
+                            this.server_hangup(props.root_invite_headers);
+                        } else if (ivr_ep && typeof ivr_ep.handle_dtmf === 'function') {
+                            ivr_ep.handle_dtmf(event.digit, event);
                         }
                     },
                     callback: (d) => {
@@ -242,7 +254,7 @@ class VOIP{
                 var c = null;            
                 for(var i = mg.length - 1; i >= 0; i--){
                     if(mg[i].callback !== undefined){
-                        console.log('callback found')
+                        debug.sip('callback found')
                         c = mg[i].callback;
                         break;
                     }
@@ -285,7 +297,7 @@ class VOIP{
 
             let cb = check_for_callbacks(tag, branch);
             if(cb == undefined){
-                console.log('no callback')
+                debug.sip('no callback')
                 if(user_agent_type == 'client'){
                     if(this.transparent == true){
                         client_callback({type:res.method || res.statusCode, message:res})
@@ -348,6 +360,15 @@ class VOIP{
         var tag = SIP.Parser.ParseHeaders(res.headers).From.tag;
         var branch = SIP.Parser.ParseHeaders(res.headers).Via.branch;
         var type = res.method || res.statusCode;
+        if (res.statusCode === 407) {
+            // Expose the latest proxy challenge so apps can attach digest
+            // credentials to in-dialog requests (some providers 404 unauthenticated
+            // in-dialog requests instead of challenging them).
+            try {
+                const h = SIP.Parser.ParseHeaders(res.headers);
+                if (h['Proxy-Authenticate']) this.last_proxy_challenge = h['Proxy-Authenticate'];
+            } catch (e) { /* ignore */ }
+        }
         if(type == 'BYE'){
             let h = SIP.Parser.ParseHeaders(res.headers);
             delete h['Content-Length'];
@@ -359,6 +380,14 @@ class VOIP{
                 headers: h,
             }));
             client_callback({type:'BYE', message:res});
+            return;
+        }
+        if(type == 'ACK'){
+            // An in-dialog ACK from the remote side (e.g. the provider
+            // acknowledging our 200 OK for an inbound INVITE we accepted).
+            // Apps use this to know the dialog is truly established and media
+            // is flowing, and to resync prompt playback to the start.
+            client_callback({type:'ACK', message:res});
             return;
         }
         if(type == 'NOTIFY'){
@@ -461,12 +490,12 @@ class VOIP{
     uas_responses(msg, client_callback){
         var res = SIP.Parser.parse(msg.toString());
         var type = res.method || res.statusCode;
-        console.log('UAS RESPONSES > client_callback')
+        debug.sip('UAS RESPONSES > client_callback')
         client_callback({type:type, message:res})
     }
 
     uas_handle_registration(msg, client_callback){
-        console.log('uas_handle_registration')
+        debug.sip('uas_handle_registration')
         var parsed_headers = SIP.Parser.ParseHeaders(msg.headers);
         const request_uri = msg.requestUri;
         let client_username = parsed_headers.Contact.contact.username;
@@ -536,7 +565,7 @@ class VOIP{
     }
 
     uas_handle_invite(msg, client_callback){
-        console.log('uas_handle_invite')
+        debug.sip('uas_handle_invite')
         let root_invite_headers = SIP.Parser.ParseHeaders(msg.headers);
         const request_uri = msg.requestUri;
         let auth_valid = true;
@@ -684,6 +713,44 @@ class VOIP{
         return {type:'ACK', message:msg};
     }
 
+    // Actively hang up an inbound call: send a BYE to the caller and clean up.
+    // Uses the original INVITE headers so From/To/Call-ID mirror the dialog.
+    server_hangup(root_invite_headers, client_callback){
+        if (!root_invite_headers) return;
+        let caller_ip = root_invite_headers.Contact && root_invite_headers.Contact.contact ? root_invite_headers.Contact.contact.ip : null;
+        let caller_port = root_invite_headers.Contact && root_invite_headers.Contact.contact ? root_invite_headers.Contact.contact.port : null;
+        let call_id = root_invite_headers['Call-ID'];
+        // From/To must mirror the dialog as the caller sees it: our BYE says
+        // "we (the callee) are hanging up", so From = the INVITE's To, To = the
+        // INVITE's From (caller), CSeq continues after the INVITE.
+        const bye_headers = {
+            'Via': { uri: { ip: this.transport.ip, port: this.transport.port }, branch: SIP.Builder.generateBranch() },
+            'To': root_invite_headers.From,
+            'From': root_invite_headers.To,
+            'CSeq': { count: (root_invite_headers.CSeq && root_invite_headers.CSeq.count ? Number(root_invite_headers.CSeq.count) : 1) + 1, method: 'BYE' },
+            'Call-ID': call_id,
+            'Contact': { contact: { username: this.transport.ip, ip: this.transport.ip, port: this.transport.port } },
+        };
+        const ruri_user = root_invite_headers.From && root_invite_headers.From.contact ? root_invite_headers.From.contact.username : '';
+        const ruri = ruri_user ? `sip:${ruri_user}@${caller_ip}:${caller_port}` : `sip:${caller_ip}:${caller_port}`;
+        const bye = SIP.Builder.SIPMessageObject({
+            isResponse: false,
+            method: 'BYE',
+            requestUri: ruri,
+            headers: bye_headers,
+        });
+        if (caller_ip && caller_port) {
+            this.server_send(bye, caller_ip, caller_port, (d) => {
+                // Far side acknowledged our BYE; nothing more to do.
+                if (this.pending_invites) delete this.pending_invites[call_id];
+                if (client_callback) client_callback(d);
+            });
+        }
+        try { this.SessionManager.remove_session(call_id); } catch(e){}
+        if (this.pending_invites) delete this.pending_invites[call_id];
+        return bye;
+    }
+
     uas_handle_bye(msg, client_callback){
         let parsed_headers = SIP.Parser.ParseHeaders(msg.headers);
         let call_id = parsed_headers['Call-ID'];
@@ -771,7 +838,7 @@ class VOIP{
     }
 
     uas_handle_subscribe(msg, client_callback){
-        console.log('uas_handle_subscribe')
+        debug.sip('uas_handle_subscribe')
         let parsed_headers = SIP.Parser.ParseHeaders(msg.headers);
         this.server_send(SIP.Builder.SIPMessageObject({
             isResponse: true,
@@ -855,6 +922,10 @@ class VOIP{
             console.log(`REGISTERED for ${expires} seconds`);
             this.status = 'REGISTERED';
             client_callback({type:'REGISTERED', message:response});
+            // Refresh at ~85% of the granted expiry (standard practice): refreshing
+            // exactly at expiry leaves a window where the binding is dead and
+            // in-dialog requests can be rejected by the registrar.
+            const refresh_ms = Math.max(1000, Math.floor(expires * 850));
             setTimeout(() => {
                 this.register({
                     username: this.username,
@@ -862,7 +933,7 @@ class VOIP{
                     register_ip: this.register_ip,
                     register_port: this.register_port,
                 }, client_callback);
-            }, expires * 1000);
+            }, refresh_ms);
         };
 
         const sendAttempt = (challenge_data, proxy_auth, is_stale_retry) => {
@@ -908,6 +979,9 @@ class VOIP{
                     var challenge_data = (response.statusCode === 401)
                         ? parsed_headers['WWW-Authenticate']
                         : parsed_headers['Proxy-Authenticate'];
+                    // Remember the live challenge so apps can attach digest
+                    // credentials to in-dialog requests (BYE etc).
+                    if (challenge_data) this.last_proxy_challenge = challenge_data;
                     var new_proxy_auth = (response.statusCode === 407);
                     if(!challenge_data){
                         fail(response);

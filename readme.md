@@ -24,6 +24,8 @@ This workspace has been hardened for the available test flow:
 - RTP sessions that can bind to a local IPv4 address and advertise a different IPv4 RTP IP.
 - Direct raw `ulaw` media streaming as RTP.
 - RFC 2833 DTMF detection and duplicate-event suppression.
+- DTMF decoding follows the remote SDP: telephone-event payload types are unioned from every SDP we see (our offer, the provider's 200 OK / INVITE, re-INVITEs), so DTMF works in both call directions even when the provider negotiates its own payload type (e.g. Callcentric).
+- Declarative IVR state machine (`SIP.IvrFlow`): per-state digit maps, multi-digit collection with `#` terminator and inter-digit timeout, no-input retries with give-up routes, hangup routes, and RFC 2833 event-code normalization.
 - Local loopback test that removes carrier/NAT/handset behavior from the SIP media test.
 
 ## Requirements
@@ -80,14 +82,10 @@ SIP_HANGUP_AFTER_MS=0 SIP_TIMEOUT_MS=60000 node examples/ivr_env_test.js 2>/dev/
 
 ### External IVR test
 
-`examples/ivr_env_test.js` registers a UAC, makes one call, and connects a raw RTP session. Its diagnostics include:
+`examples/ivr_env_test.js` registers a UAC and runs the `SIP.IvrFlow` menu: main menu (1–4 sub-menus, `*` help, `0` goodbye), invalid-input handling, and no-input timeouts. It works in two modes:
 
-- INVITE/ACK/200 signaling.
-- Outbound raw `ulaw` streaming.
-- RTCP sender reports.
-- Inbound packet counts.
-- Remote `BYE` timing.
-- DTMF acceptance.
+- Outbound (default): place one call to `SIP_TARGET`, answer, stream prompts, react to DTMF via the flow engine.
+- Inbound: set `INBOUND_ONLY=1`, then call the registered number from a handset; the app answers and drives the same flow.
 
 Useful environment values:
 

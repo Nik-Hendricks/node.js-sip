@@ -9,6 +9,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { execFileSync } = require('child_process')
+const debug = require('../utils_debug')
 
 class Transports {
     constructor(props){
@@ -162,7 +163,8 @@ class Transports {
     }
 
     send(message, ip, port, callback){
-        console.log(`${this.unique_debug_id} Sending Message To: ${ip}:${port}`)
+        debug.sip(`${this.unique_debug_id} Sending Message To: ${ip}:${port}`)
+        debug.sip(message.toString())
         if(this._is_stream()){
             this._stream_send(message, ip, port, callback);
             return;
@@ -226,8 +228,8 @@ class Transports {
             return;
         }
         this.socket.on('message', (msg, rinfo) => {
-            console.log(`${this.unique_debug_id} Received Message From: ${rinfo.address}:${rinfo.port}`)
-            console.log(msg.toString())
+            debug.sip(`${this.unique_debug_id} Received Message From: ${rinfo.address}:${rinfo.port}`)
+            debug.sip(msg.toString())
             callback(msg);
         })
     }
