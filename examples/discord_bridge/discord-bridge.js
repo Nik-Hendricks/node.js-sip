@@ -83,13 +83,15 @@ export class DiscordBridge {
     constructor({ onDisconnect } = {}) {
         this.onDisconnect = onDisconnect;
         this.connection = null;
+        this.channelId = null;
         this.player = null;
+        this.musicPlayer = null;
         this.phoneStream = null;
         this.speakers = new Map();
         this.lastSample = 0;
     }
 
-    async join(channel) {
+    async join(channel, { musicStream } = {}) {
         this.leave();
         const connection = joinVoiceChannel({
             channelId: channel.id,
@@ -99,6 +101,7 @@ export class DiscordBridge {
             selfMute: false,
         });
         this.connection = connection;
+        this.channelId = channel.id;
 
         connection.on(VoiceConnectionStatus.Disconnected, async () => {
             // Moved to another channel reconnects by itself; kicked or channel
@@ -131,8 +134,18 @@ export class DiscordBridge {
         this.player.play(createAudioResource(this.phoneStream, { inputType: StreamType.Raw }));
         connection.subscribe(this.player);
 
+        // Music: 48 kHz stereo s16le from MusicManager, same encoding path.
+        if (musicStream) {
+            this.musicPlayer = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+            this.musicPlayer.on("error", (err) => console.error("Music player error:", err.message));
+            this.musicPlayer.play(createAudioResource(musicStream, { inputType: StreamType.Raw }));
+            connection.subscribe(this.musicPlayer);
+        }
+
         // Discord -> caller: decode each speaker as they start talking.
-        connection.receiver.speaking.on("start", (userId) => this.#listen(userId));
+        connection.receiver.speaking.on("start", (userId) => {
+            this.#listen(userId);
+        });
     }
 
     #listen(userId) {
@@ -198,12 +211,15 @@ export class DiscordBridge {
     leave() {
         this.speakers.clear();
         this.player?.stop(true);
+        this.musicPlayer?.stop(true);
         this.phoneStream?.push(null);
         if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
             this.connection.destroy();
         }
         this.connection = null;
+        this.channelId = null;
         this.player = null;
+        this.musicPlayer = null;
         this.phoneStream = null;
     }
 }

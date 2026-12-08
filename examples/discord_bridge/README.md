@@ -1,6 +1,6 @@
-# SIP to Discord voice bridge
+# SIP to Discord voice bridge + music bot
 
-Call your SIP number, choose a server and a voice channel on the keypad, and a Discord bot joins that channel for you. You hear everyone in the channel, and they hear you.
+Call your SIP number, choose a server and a voice channel on the keypad, and a Discord bot joins that channel for you. You hear everyone in the channel, and they hear you. It doubles as a music bot: queue tracks from Spotify or YouTube and the bot plays them in the channel, controlled from your phone or the shell.
 
 This example registers as a SIP client with your provider and uses node.js-sip for signalling and G.711 encoding. It has its own `package.json`, so the Discord packages it needs are never installed with the library.
 
@@ -8,13 +8,37 @@ This example registers as a SIP client with your provider and uses node.js-sip f
 
 1. **Choose a server.** A spoken menu lists the servers the bot is in. This step is skipped if there is only one.
 2. **Choose a voice channel.** A spoken menu lists the voice channels where the bot can view, connect and speak. This step is skipped if there is only one.
-3. **Talk.** The bot joins the channel and passes audio both ways.
+3. **Talk.** The bot joins the channel and passes audio both ways. Queued music plays underneath and is controlled by the keypad.
 
-| Key | What it does |
-| --- | --- |
-| 1–9 | Choose an option. Menus repeat until you press a key. |
-| `*` | Go back one screen. In a channel, the bot leaves it and you return to the channel list. |
-| `#` | Hang up. The bot leaves the channel. |
+| Key | In a menu | In a channel |
+| --- | --- | --- |
+| 1–9 | Choose an option. Menus repeat until you press a key. | 1 pause/resume music, 2 skip track, 3 stop music and clear the queue |
+| `0` | (ignored) | Loop the current track |
+| `*` | Go back one screen. In a channel, the bot leaves it and you return to the channel list. | same |
+| `#` | Hang up. The bot leaves the channel. | Hang up the call — but music keeps playing in the channel until you stop it |
+
+## Music
+
+Queue tracks with `play.sh` ( talks to the bot's local control endpoint on `127.0.0.1:8102` ), or by typing the same `$commands` in any Discord text channel the bot can read:
+
+```bash
+./play.sh '$play https://open.spotify.com/track/...'   # Spotify (resolved via spotDL)
+./play.sh '$play https://www.youtube.com/watch?v=...'  # YouTube and anything yt-dlp supports
+./play.sh '$play daft punk one more time'              # plain text = YouTube search
+./play.sh '$volume 80'         # 0-200%
+./play.sh '$remove 2'          # drop queue position 2
+./play.sh '$queue'             # what's queued / now playing
+./play.sh '$skip'              # next track
+./play.sh '$pause'             # pause/resume
+./play.sh '$loop'              # repeat the current track
+./play.sh '$stop'              # clear the queue
+```
+
+Resolved audio is cached on disk (`~/cache/node-js-sip-music/`), so re-queueing a track is instant. The queue itself survives restarts. Typing `$play` in a text channel while you're sitting in a voice channel makes the bot join you — no phone call needed. After 10 minutes with no call and no music (`IDLE_LEAVE_MS`), the bot leaves the channel.
+
+Spotify links are resolved to their YouTube audio by [spotDL](https://github.com/spotDL/spotify-downloader); every other URL is fetched by yt-dlp. Tracks auto-advance through the queue. Music only plays while the bot is in a voice channel: queue tracks any time, and they start when you call in and bridge (or keep playing after you hang up until `$stop` / key 3).
+
+Install the resolvers once: `pip install yt-dlp spotdl` (plus `--break-system-packages` on PEP-668 distros).
 
 ## Requirements
 
@@ -63,6 +87,8 @@ SIP: registered as <your username>. Call that number to start.
 | `index.js` | Registers with your SIP provider, answers calls, runs the menus and handles keypad presses. |
 | `rtp.js` | Sends and receives the call audio (G.711 µ-law RTP) and decodes keypad presses (RFC 2833). |
 | `discord-bridge.js` | Joins the voice channel, sends the caller's audio into it, and mixes everyone speaking into one stream for the phone. |
+| `music.js` | The music queue: resolves Spotify/YouTube links to audio and streams it into the channel. |
+| `play.sh` | Shell client for the music queue (`$play <url>`, `$skip`, `$pause`, `$stop`, `$queue`). |
 | `tts.js` | Turns menu text into speech with the operating system's speech engine and caches each prompt after its first use. |
 
 Call audio is handled in `rtp.js` instead of `RTP.Session`, because the bridge needs live two-way audio and has to switch between menu prompts and the channel. `RTP.Session` plays a file on a loop.
@@ -72,5 +98,6 @@ Call audio is handled in `rtp.js` instead of `RTP.Session`, because the bridge n
 - One call at a time. A second caller is answered and then hung up straight away.
 - Each menu lists at most 9 servers or channels.
 - Stage channels are not offered.
+- Spotify plays via spotDL's YouTube resolution, not Spotify's own stream.
 - When you press `#`, the hangup message is built the same way as in `examples/ivr_env_test.js`. If your provider rejects it, the bot still leaves Discord, but the phone line may stay open until you hang up.
 - If no audio reaches you on a call, check that `SIP_LOCAL_IP` is correct and that your firewall allows UDP on `RTP_PORT`.

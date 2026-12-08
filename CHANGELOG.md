@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Added
+- Discord bridge music mode: queue Spotify/YouTube tracks (`$play <url|search>`),
+  controlled from the phone keypad in-channel (1 pause, 2 skip, 3 stop, 0 loop),
+  from Discord chat (`$play`, `$skip`, `$pause`, `$stop`, `$loop`, `$volume`,
+  `$remove`, `$queue`), or from the shell (`play.sh`). Tracks auto-advance;
+  music keeps playing after hanging up until stopped. Spotify links resolve via
+  spotDL, everything else via yt-dlp; resolved audio is cached on disk (instant
+  replays), the queue survives restarts, plain-text `$play` searches YouTube,
+  and `$play` from chat auto-joins your voice channel.
+### Added
 - `examples/discord_bridge/`: call your SIP number to join a Discord voice
   channel through a bot. A spoken keypad IVR picks the server and channel
   (skipping either when there is only one choice), with `*` to go back and

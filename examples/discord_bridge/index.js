@@ -1,15 +1,20 @@
 // Call your SIP number, pick a Discord server and voice channel from the
 // keypad, and talk in that channel through the bot.
 //
-//   1-9  choose an option
+//   1-9  choose an option; in a channel: 1 pause/play music, 2 skip, 3 stop music
 //   *    go back (from a channel: leave it and go back to the list)
-//   #    hang up
+//   #    hang up (music keeps playing in the channel until stopped)
+//
+// Music links are queued out-of-band with play.sh ($play <url>, $skip,
+// $pause, $stop, $queue) or by POSTing to http://127.0.0.1:8102/cmd.
 import "dotenv/config";
+import http from "node:http";
 import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits } from "discord.js";
 import VOIP from "../../index.js";
 import SIP from "../../SIP/index.js";
 import { RtpStream } from "./rtp.js";
 import { DiscordBridge } from "./discord-bridge.js";
+import { MusicManager } from "./music.js";
 import { speak } from "./tts.js";
 
 const config = {
@@ -33,14 +38,66 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---------------------------------------------------------------- Discord
 
-const discord = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+const discord = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+});
 const discordReady = new Promise((resolve) => discord.once(Events.ClientReady, resolve));
+// The Message Content intent is privileged: until it is enabled in the
+// Developer Portal, Discord closes the gateway connection with a fatal
+// "Used disallowed intents" error thrown inside @discordjs/ws. Swallow just
+// that error so voice/SIP keep working; chat $commands stay unavailable.
+process.on("uncaughtException", (err) => {
+    if (/disallowed intents/i.test(err?.message || "")) {
+        console.error("Discord: Message Content intent is disabled — enable it (Developer Portal -> Bot -> Privileged Gateway Intents) to use $commands in chat. Continuing without it.");
+        return;
+    }
+    console.error("Uncaught:", err);
+    process.exit(1);
+});
 discord.once(Events.ClientReady, () => console.log(`Discord: logged in as ${discord.user.tag}`));
 discord.login(config.discordToken);
+
+// ---------------------------------------------------------------- Music
+
+const music = new MusicManager();
+let musicOnDisconnect = null; // set while a call is being bridged
+
+// Keep the persisted queue in sync with every change.
+music.on("queue", () => music.saveState());
+process.on("exit", () => music.saveState());
+music.restoreState();
+
+// Idle leave: if the bot is in a voice channel with no call and no music for
+// IDLE_LEAVE_MS (default 10 min), leave the channel.
+const IDLE_LEAVE_MS = Number(process.env.IDLE_LEAVE_MS ?? 10 * 60_000);
+let lastMusicActivity = Date.now();
+const bumpActivity = () => (lastMusicActivity = Date.now());
+music.on("track", bumpActivity);
+music.on("queue", bumpActivity);
+setInterval(() => {
+    if (!bridge.connection || call) return;
+    if (Date.now() - lastMusicActivity < IDLE_LEAVE_MS) return;
+    console.log("Idle: no call and no music, leaving voice channel");
+    bridge.leave();
+    music.detach();
+}, 60_000);
+
+// Announce new tracks and music actions to the phone while a call is bridged.
+music.on("track", (item) => {
+    if (call?.screen === "bridge") say(`Now playing: ${item.title}.`);
+});
+let lastPaused = false;
+setInterval(() => {
+    if (music.paused !== lastPaused) {
+        lastPaused = music.paused;
+        if (call?.screen === "bridge") say(music.paused ? "Music paused." : "Music resumed.");
+    }
+}, 500);
 
 const bridge = new DiscordBridge({
     onDisconnect: () => {
         if (call?.screen === "bridge") canGoBack() ? goBack() : hangup();
+        else musicOnDisconnect?.();
     },
 });
 
@@ -61,6 +118,93 @@ await rtp.listen();
 rtp.on("dtmf", (key) => onKey(key));
 rtp.on("audio", (pcm) => {
     if (call?.screen === "bridge") bridge.pushPhoneAudio(pcm);
+});
+
+// ---------------------------------------------------------------- Commands
+
+// Shared command parser for the HTTP control endpoint and Discord messages:
+//   $play <url|search text>, $skip, $pause, $stop, $loop, $volume, $remove, $queue
+function runCommand(text) {
+    const raw = String(text || "").trim().replace(/^\$\s*/, "");
+    const sp = raw.indexOf(" ");
+    const name = (sp === -1 ? raw : raw.slice(0, sp)).toLowerCase();
+    const rest = sp === -1 ? "" : raw.slice(sp + 1).trim();
+    switch (name) {
+        case "play":
+            if (!rest) return "usage: $play <url or search>";
+            music.enqueue(rest);
+            return `queued: ${rest}`;
+        case "skip":
+            music.skip();
+            return "skipped";
+        case "pause":
+        case "resume":
+            music.togglePause();
+            return "toggled pause";
+        case "stop":
+            music.stop();
+            return "queue cleared";
+        case "loop":
+            return music.toggleLoop() ? "loop ON - the current track repeats" : "loop OFF";
+        case "volume": {
+            const v = Number(rest);
+            if (!Number.isFinite(v)) return "usage: $volume <0-200>";
+            music.setVolume(v);
+            return `volume: ${Math.round(music.volume * 100)}%`;
+        }
+        case "remove": {
+            const n = Number(rest);
+            if (!Number.isInteger(n) || n < 1) return "usage: $remove <n> (positions from $queue)";
+            return music.remove(n) ? `removed queue position ${n}` : `no such queue position: ${n}`;
+        }
+        case "queue":
+            return music.queueList();
+        default:
+            return "commands: $play <url|search>, $skip, $pause, $stop, $loop, $volume <0-200>, $remove <n>, $queue";
+    }
+}
+
+// Any message starting with $ in a text channel the bot can read runs as a
+// command. Needs the Message Content intent enabled in the Developer Portal.
+discord.on(Events.MessageCreate, async (msg) => {
+    if (msg.author.bot) return;
+    const text = msg.content.trim();
+    if (!text.startsWith("$")) return;
+    try {
+        // Auto-join: $play from chat while you're sitting in a voice channel
+        // brings the bot to you - no phone call needed.
+        if (/^\$?\s*play\b/i.test(text) && !bridge.connection) {
+            const vc = msg.member?.voice?.channel;
+            if (vc) {
+                try {
+                    await bridge.join(vc, { musicStream: music.out });
+                    music.attach();
+                    console.log(`Auto-joined ${vc.name} for music`);
+                } catch (err) {
+                    console.error(`Auto-join failed: ${err.message}`);
+                }
+            }
+        }
+        await msg.reply(runCommand(text));
+    } catch (err) {
+        console.error("Discord command reply failed:", err.message);
+    }
+});
+
+// ---------------------------------------------------------------- Music control over HTTP
+
+// Local-only control endpoint: POST $play <url> | $skip | $pause | $stop | $loop | $queue
+// to http://127.0.0.1:8102/cmd (see play.sh).
+const control = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+        res.setHeader("content-type", "text/plain");
+        res.end(runCommand(body) + "\n");
+    });
+});
+control.listen(Number(process.env.MUSIC_CONTROL_PORT || 8102), "127.0.0.1", () => {
+    console.log(`Music control: POST $play <url> to http://127.0.0.1:${Number(process.env.MUSIC_CONTROL_PORT || 8102)}/cmd`);
 });
 
 // ---------------------------------------------------------------- IVR
@@ -138,8 +282,11 @@ async function joinChannel(channel) {
     navigate("bridge");
     const token = call.token;
     say(`Joining ${channel.name}.`);
+    // Already connected to this exact channel (e.g. hung up earlier with
+    // music playing)? Don't tear down and rejoin; just take control again.
+    const alreadyIn = bridge.connection && bridge.channelId === channel.id;
     try {
-        await bridge.join(channel);
+        if (!alreadyIn) await bridge.join(channel, { musicStream: music.out });
     } catch (err) {
         console.error(`Could not join ${channel.name}:`, err.message);
         if (call?.token !== token) return;
@@ -147,10 +294,21 @@ async function joinChannel(channel) {
         return;
     }
     // The caller pressed a key or hung up while we were connecting.
-    if (call?.token !== token) return bridge.leave();
+    if (call?.token !== token) {
+        // Keep the music playing if a call is queued, otherwise leave.
+        if (!music.isActive()) bridge.leave();
+        return;
+    }
 
     console.log(`Bridged call to #${channel.name} in ${channel.guild.name}`);
+    musicOnDisconnect = () => {
+        // Bot was kicked/deafened out of the channel mid-call.
+        musicOnDisconnect = null;
+        music.detach();
+        if (call) hangup();
+    };
     rtp.setSource(() => bridge.pullMix());
+    music.attach();
     const back = canGoBack() ? "Press star to leave, or pound to hang up." : "Press pound to hang up.";
     say(`Connected to ${channel.name}. ${back}`);
 }
@@ -181,6 +339,15 @@ function onKey(key) {
     if (key === "#") return hangup();
     if (key === "*") return goBack();
 
+    // In a channel, digits control the music queue.
+    if (call.screen === "bridge") {
+        if (key === "1") music.togglePause();
+        else if (key === "2") music.skip();
+        else if (key === "3") music.stop();
+        else if (key === "0") say(music.toggleLoop() ? "Looping this track." : "Loop off.");
+        return;
+    }
+
     const choice = call.options?.[Number(key) - 1];
     if (!choice || key === "0") return;
     if (call.screen === "guild") showChannels(choice);
@@ -192,7 +359,13 @@ function onKey(key) {
 function endCall() {
     if (!call) return;
     call.token++;
-    leaveChannel();
+    musicOnDisconnect = null;
+    // Hanging up with music queued leaves the bot in the channel playing on;
+    // that is the music-bot behavior. Everything else leaves as before.
+    if (!music.isActive()) {
+        leaveChannel();
+        music.detach();
+    }
     rtp.stop();
     call = null;
     console.log("Call ended");
@@ -273,6 +446,41 @@ async function onIncomingCall(event) {
     if (call === thisCall) showGuilds();
 }
 
+// One handler for every SIP event, reused by the registration-retry path so
+// the event chain never gets orphaned on a no-op callback.
+function handleSipEvent(event) {
+    if (!event) return;
+    if (event.type === "REGISTERED") {
+        console.log(`SIP: registered as ${config.username}. Call that number to start.`);
+    } else if (event.type === "REGISTER_FAILED") {
+        // Registration can be bounced (provider nonce churn). Retry instead of dying.
+        console.error("SIP registration failed:", event.message?.statusCode, event.message?.statusText, "— retrying in 5s");
+        setTimeout(() => {
+            try {
+                sip.register(
+                    {
+                        username: config.username,
+                        register_password: config.password,
+                        register_ip: config.server,
+                        register_port: config.port,
+                    },
+                    handleSipEvent
+                );
+            } catch (err) {
+                console.error("Re-register failed:", err.message);
+            }
+        }, 5000);
+    } else if (event.type === "INCOMING_CALL") {
+        onIncomingCall(event);
+    } else if (event.type === "BYE") {
+        const callId = SIP.Parser.ParseHeaders(event.message.headers)["Call-ID"];
+        if (call && callId === call.callId) {
+            console.log("Caller hung up");
+            endCall();
+        }
+    }
+}
+
 const sip = new VOIP(
     {
         type: "client",
@@ -283,23 +491,7 @@ const sip = new VOIP(
         accept_sdp: answerSdp,
         transport: { type: "udp4", port: 0, ip: config.localIp },
     },
-    (event) => {
-        if (!event) return;
-        if (event.type === "REGISTERED") {
-            console.log(`SIP: registered as ${config.username}. Call that number to start.`);
-        } else if (event.type === "REGISTER_FAILED") {
-            console.error("SIP registration failed:", event.message?.statusCode, event.message?.statusText);
-            process.exit(1);
-        } else if (event.type === "INCOMING_CALL") {
-            onIncomingCall(event);
-        } else if (event.type === "BYE") {
-            const callId = SIP.Parser.ParseHeaders(event.message.headers)["Call-ID"];
-            if (call && callId === call.callId) {
-                console.log("Caller hung up");
-                endCall();
-            }
-        }
-    }
+    handleSipEvent
 );
 
 process.on("SIGINT", () => {
