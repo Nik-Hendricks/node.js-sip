@@ -56,6 +56,7 @@ function ytSearch(query, max = 5) {
 
 // 48 kHz stereo s16le = 192,000 bytes per second; one 20 ms frame of it:
 const FRAME_BYTES = 3840;
+const SILENCE_FRAME = Buffer.alloc(FRAME_BYTES); // 20 ms of 48 kHz stereo s16le silence
 
 function run(cmd, args, timeoutMs = 10 * 60_000) {
     return new Promise((resolve, reject) => {
@@ -304,6 +305,7 @@ export class MusicManager extends EventEmitter {
 
     togglePause() {
         this.paused = !this.paused;
+        console.log(`Music ${this.paused ? "paused" : "resumed"} (proc: ${!!this.proc}, active: ${this.active})`);
     }
 
     setVolume(percent) {
@@ -582,16 +584,19 @@ export class MusicManager extends EventEmitter {
 
     #pump() {
         if (!this.active || !this.proc) return;
-        if (this.paused) return; // ffmpeg blocks on its pipe once we stop reading
+        if (this.paused) {
+            // Push silence to keep the Discord player healthy; stalling the stream
+            // entirely can cause the voice connection to drop or time out.
+            this.out.push(SILENCE_FRAME);
+            return;
+        }
         let budget = FRAME_BYTES;
         while (budget > 0) {
             let chunk = this.proc.stdout.read(Math.min(budget, 64 * 1024));
             if (!chunk || chunk.length === 0) break;
             if (this.volume !== 1) chunk = applyVolume(chunk, this.volume);
-            const ok = this.out.push(chunk);
+            this.out.push(chunk);
             this.pumpedBytes = (this.pumpedBytes || 0) + chunk.length;
-            if (Math.floor(this.pumpedBytes / FRAME_BYTES) % 250 === 0 && this.pumpedBytes > 0) {
-            }
             budget -= chunk.length;
         }
     }

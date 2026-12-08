@@ -159,8 +159,16 @@ function runCommand(text) {
         }
         case "queue":
             return music.queueList();
+        case "state":
+            return [
+                `music:    ${music.paused ? "PAUSED" : music.current ? "playing" : "idle"}`,
+                `discord:  ${bridge.connection ? "connected" : "not connected"}`,
+                `call:     ${call ? `${call.screen} (screen)` : "none"}`,
+                `volume:   ${Math.round(music.volume * 100)}%`,
+                `loop:     ${music.loop ? "ON" : "off"}`,
+            ].join("\n");
         default:
-            return "commands: $play <url|search>, $skip, $pause, $stop, $loop, $volume <0-200>, $remove <n>, $queue";
+            return "commands: $play <url|search>, $skip, $pause, $stop, $loop, $volume <0-200>, $remove <n>, $queue, $state";
     }
 }
 

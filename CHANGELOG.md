@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+- Discord bridge music pause/resume: pausing no longer starves the Discord
+  audio player. While paused the pump now pushes silence frames instead of
+  stalling the stream, so resuming is instant and the voice connection stays
+  healthy. Added `$state` (chat/phone-shell) and a log line on every pause
+  toggle to make future control-flow bugs obvious.
+
 ### Added
 - Discord bridge music mode: queue Spotify/YouTube tracks (`$play <url|search>`),
   controlled from the phone keypad in-channel (1 pause, 2 skip, 3 stop, 0 loop),

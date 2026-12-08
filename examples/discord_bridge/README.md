@@ -32,6 +32,7 @@ Queue tracks with `play.sh` ( talks to the bot's local control endpoint on `127.
 ./play.sh '$pause'             # pause/resume
 ./play.sh '$loop'              # repeat the current track
 ./play.sh '$stop'              # clear the queue
+./play.sh '$state'             # music/connection/call state at a glance
 ```
 
 Resolved audio is cached on disk (`~/cache/node-js-sip-music/`), so re-queueing a track is instant. The queue itself survives restarts. Typing `$play` in a text channel while you're sitting in a voice channel makes the bot join you — no phone call needed. After 10 minutes with no call and no music (`IDLE_LEAVE_MS`), the bot leaves the channel.
