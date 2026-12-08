@@ -19,17 +19,17 @@ This workspace has been hardened for the available test flow:
 
 Three supervised daemons turn the SIP bridge into a self-driving phone agent:
 
-1. `examples/live_agent_bridge.js` — SIP/UAC: registers, answers inbound, DTMF→IvrFlow, live-audio TCP socket (`:8100`, raw 8 kHz mu-law duplex).
-2. `examples/voice_daemon.py` — resident STT (vosk, endpointing → `/tmp/utterances.log`) + resident neural TTS (piper, control port `:8101`, one line of text = one spoken sentence).
-3. `examples/converse_daemon.py` — the brain: tails finalized utterances, asks the local ollama model (default `qwen4:latest`), and speaks the reply sentence-by-sentence through the TTS daemon. Logs every turn to `/tmp/conversation.log`.
+1. `phone-agent/live_agent_bridge.js` — SIP/UAC: registers, answers inbound, DTMF→IvrFlow, live-audio TCP socket (`:8100`, raw 8 kHz mu-law duplex).
+2. `phone-agent/voice_daemon.py` — resident STT (vosk, endpointing → `/tmp/utterances.log`) + resident neural TTS (piper, control port `:8101`, one line of text = one spoken sentence).
+3. `phone-agent/converse_daemon.py` — the brain: tails finalized utterances, asks the local ollama model (default `qwen4:latest`), and speaks the reply sentence-by-sentence through the TTS daemon. Logs every turn to `/tmp/conversation.log`.
 
-Bring the stack up with `npm run phone:up` (or the individual `examples/supervisors/*_supervise.sh` scripts). Call the DID; talk; answers arrive ~2–4 s after you finish speaking — no human in the loop. Swap the brain with `CONVERSE_MODEL=...`, the voice with `PIPER_VOICE=...`, the STT with `VOSK_MODEL=...`.
+Bring the stack up with `npm run phone:up` (or the individual `phone-agent/supervisors/*_supervise.sh` scripts). Call the DID; talk; answers arrive ~2–4 s after you finish speaking — no human in the loop. Swap the brain with `CONVERSE_MODEL=...`, the voice with `PIPER_VOICE=...`, the STT with `VOSK_MODEL=...`.
 
 ### Programmatic control (MCP / JSON-line)
 
-`examples/live_agent_bridge.js` also speaks a JSON-line control protocol (stdin/stdout): `status`, `dial`, `hangup`, `load_menu`, `play`, `audio_mode`, `stats`. `examples/phone_mcp_server.js` wraps it for pi (tools: `phone_status`, `phone_dial`, `phone_hangup`, `phone_stats`, `phone_list_menus`, `phone_load_menu`, `phone_play`, `phone_audio_mode`); project config ships at `.pi/mcp.json`.
+`phone-agent/live_agent_bridge.js` also speaks a JSON-line control protocol (stdin/stdout): `status`, `dial`, `hangup`, `load_menu`, `play`, `audio_mode`, `stats`. `phone-agent/phone_mcp_server.js` wraps it for pi (tools: `phone_status`, `phone_dial`, `phone_hangup`, `phone_stats`, `phone_list_menus`, `phone_load_menu`, `phone_play`, `phone_audio_mode`); project config ships at `.pi/mcp.json`.
 
-Arbitrary agent-authored IVR menus live in `examples/ivr_menus/*.json` (`demo.json` ships a main-menu/sub-menus/collect example); prompts are raw `.ulaw` files named after states, generated with `examples/ivr_menus/generate.sh`. `examples/hear.sh` transcribes call recordings on demand; `examples/talk.sh` speaks through the neural voice.
+Arbitrary agent-authored IVR menus live in `phone-agent/ivr_menus/*.json` (`demo.json` ships a main-menu/sub-menus/collect example); prompts are raw `.ulaw` files named after states, generated with `phone-agent/ivr_menus/generate.sh`. `phone-agent/hear.sh` transcribes call recordings on demand; `phone-agent/talk.sh` speaks through the neural voice.
 
 Audio deliberately does NOT flow through MCP (40 packets/s per direction is the wrong shape for JSON-RPC); MCP controls the call, the TCP socket carries the voice.
 
