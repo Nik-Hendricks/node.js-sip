@@ -4,7 +4,7 @@
 # Usage: ./generate.sh mymenu "main=Thanks for calling Acme. Press 1 for sales, or 0 to hang up." "sales=You have reached sales..."
 #
 # Writes <name>.wav / <name>.ulaw next to this script. The bridge resolves a
-# menu state's "prompt" to <prompt>.ulaw here first, then examples/ivr_prompts/.
+# menu state's "prompt" to <prompt>.ulaw here first, then phone-agent/ivr_prompts/.
 # Pipeline: flite TTS -> ffmpeg cleanup (band-limit + loudness) -> 8 kHz mu-law.
 set -euo pipefail
 cd "$(dirname "$0")"

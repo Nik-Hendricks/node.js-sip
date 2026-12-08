@@ -55,22 +55,22 @@ const TOOLS = [
     },
     {
         name: 'phone_list_menus',
-        description: 'List available IVR menu definitions (examples/ivr_menus/*.json).',
+        description: 'List available IVR menu definitions (phone-agent/ivr_menus/*.json).',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {
         name: 'phone_load_menu',
-        description: 'Load an arbitrary IVR menu by name and apply it to the active call. Menus are JSON state machines (digits -> state/hangup/collect); you can author new ones under examples/ivr_menus/ at any time.',
+        description: 'Load an arbitrary IVR menu by name and apply it to the active call. Menus are JSON state machines (digits -> state/hangup/collect); you can author new ones under phone-agent/ivr_menus/ at any time.',
         inputSchema: {
             type: 'object',
-            properties: { name: { type: 'string', description: 'Menu name (file stem under examples/ivr_menus), e.g. "demo"' } },
+            properties: { name: { type: 'string', description: 'Menu name (file stem under phone-agent/ivr_menus), e.g. "demo"' } },
             required: ['name'],
             additionalProperties: false,
         },
     },
     {
         name: 'phone_play',
-        description: 'Play a prompt to the active call. In file audio mode it loops the raw .ulaw file; in live mode it paces it through the live feed. Name resolves to <name>.ulaw in examples/ivr_menus then examples/ivr_prompts.',
+        description: 'Play a prompt to the active call. In file audio mode it loops the raw .ulaw file; in live mode it paces it through the live feed. Name resolves to <name>.ulaw in phone-agent/ivr_menus then phone-agent/ivr_prompts.',
         inputSchema: {
             type: 'object',
             properties: { name: { type: 'string', description: 'Prompt name (e.g. "main") or path to a raw .ulaw file' } },

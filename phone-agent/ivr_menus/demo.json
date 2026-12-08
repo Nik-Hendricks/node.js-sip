@@ -1,6 +1,6 @@
 {
   "name": "demo",
-  "description": "Arbitrary agent-authored IVR menu. States map 1:1 onto SIP.IvrFlow. Each state's prompt resolves to <prompt>.ulaw in examples/ivr_menus/ (falling back to examples/ivr_prompts/). Edit this file while a call is up and send {\"cmd\":\"load_menu\",\"name\":\"demo\"} to hot-swap the menu.",
+  "description": "Arbitrary agent-authored IVR menu. States map 1:1 onto SIP.IvrFlow. Each state's prompt resolves to <prompt>.ulaw in phone-agent/ivr_menus/ (falling back to phone-agent/ivr_prompts/). Edit this file while a call is up and send {\"cmd\":\"load_menu\",\"name\":\"demo\"} to hot-swap the menu.",
   "initial": "main",
   "states": {
     "main": {

@@ -17,7 +17,7 @@
 //     Bytes you write to the socket go out as RTP (live mode); RTP audio from
 //     the caller is broadcast to every connected socket client.
 //
-//   IVR menus: arbitrary state machines live in examples/ivr_menus/*.json and
+//   IVR menus: arbitrary state machines live in phone-agent/ivr_menus/*.json and
 //     are loaded at runtime ({"cmd":"load_menu","name":"demo"}). Prompts are
 //     raw .ulaw files named after the state (state "sales" -> sales.ulaw).
 //
@@ -747,7 +747,7 @@ const commands = {
     play: (args) => {
         const name = String(args.name || args.file || '');
         const file = resolvePrompt(name);
-        if (!file) throw new Error('no prompt media found for "' + name + '" (looked in examples/ivr_menus and examples/ivr_prompts)');
+        if (!file) throw new Error('no prompt media found for "' + name + '" (looked in phone-agent/ivr_menus and phone-agent/ivr_prompts)');
         const ok = playPrompt(file);
         return { played: ok, file };
     },
@@ -848,7 +848,7 @@ dns.lookup(cfg.server, (err, address) => {
     }
     emit('boot', { username: cfg.username, server: cfg.server, audio_port: cfg.audioPort, menus: listMenus() });
     log('bridge up. type JSON commands on stdin; audio on tcp :' + cfg.audioPort);
-    log('credentials from .env; menus from examples/ivr_menus/*.json');
+    log('credentials from .env; menus from phone-agent/ivr_menus/*.json');
 });
 
 let statsTimer = null;
