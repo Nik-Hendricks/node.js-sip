@@ -9,7 +9,7 @@
 // $pause, $stop, $queue) or by POSTing to http://127.0.0.1:8102/cmd.
 import "dotenv/config";
 import http from "node:http";
-import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits } from "discord.js";
+import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits, MessageFlags, GuildMember } from "discord.js";
 import VOIP from "../../index.js";
 import SIP from "../../SIP/index.js";
 import { RtpStream } from "./rtp.js";
@@ -175,19 +175,73 @@ discord.on(Events.MessageCreate, async (msg) => {
         // brings the bot to you - no phone call needed.
         if (/^\$?\s*play\b/i.test(text) && !bridge.connection) {
             const vc = msg.member?.voice?.channel;
-            if (vc) {
-                try {
-                    await bridge.join(vc, { musicStream: music.out });
-                    music.attach();
-                    console.log(`Auto-joined ${vc.name} for music`);
-                } catch (err) {
-                    console.error(`Auto-join failed: ${err.message}`);
-                }
-            }
+            if (vc) await autoJoin(vc);
         }
         await msg.reply(runCommand(text));
     } catch (err) {
         console.error("Discord command reply failed:", err.message);
+    }
+});
+
+// Bring the bot to a voice channel the user is sitting in.
+async function autoJoin(vc) {
+    if (bridge.connection) return;
+    try {
+        await bridge.join(vc, { musicStream: music.out });
+        music.attach();
+        console.log(`Auto-joined ${vc.name} for music`);
+    } catch (err) {
+        console.error(`Auto-join failed: ${err.message}`);
+    }
+}
+
+// ---------------------------------------------------------- Slash commands
+
+// Native Discord UI: /play /skip /pause /stop /loop /volume /remove /queue.
+// Registered per-guild on startup so they appear immediately (global commands
+// can take up to an hour to propagate).
+const SLASH_COMMANDS = [
+    { name: "play", description: "Queue a track: Spotify/YouTube URL or search text", options: [{ name: "query", description: "URL or search text", type: 3, required: true }] },
+    { name: "skip", description: "Skip to the next track" },
+    { name: "pause", description: "Pause or resume the music" },
+    { name: "stop", description: "Stop music and clear the queue" },
+    { name: "loop", description: "Loop the current track" },
+    { name: "volume", description: "Set music volume", options: [{ name: "percent", description: "0-200", type: 4, required: true }] },
+    { name: "remove", description: "Remove a queued track by position", options: [{ name: "position", description: "queue position from /queue", type: 4, required: true }] },
+    { name: "queue", description: "Show the queue" },
+];
+
+discord.once(Events.ClientReady, async (client) => {
+    for (const guild of client.guilds.cache.values()) {
+        try {
+            await guild.commands.set(SLASH_COMMANDS);
+            console.log(`Slash commands registered in ${guild.name}`);
+        } catch (err) {
+            console.error(`Slash command registration failed in ${guild.name}:`, err.message);
+        }
+    }
+});
+
+discord.on(Events.InteractionCreate, async (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    const name = interaction.commandName;
+    // Same parser as the $ commands; build the equivalent command text.
+    let text;
+    if (name === "play") text = `$play ${interaction.options.getString("query", true)}`;
+    else if (name === "volume") text = `$volume ${interaction.options.getInteger("percent", true)}`;
+    else if (name === "remove") text = `$remove ${interaction.options.getInteger("position", true)}`;
+    else text = `$${name}`;
+
+    // /play also auto-joins the caller's voice channel, like the $ command.
+    if (name === "play" && !bridge.connection) {
+        const vc = interaction.member instanceof GuildMember ? interaction.member.voice?.channel : null;
+        if (vc) await autoJoin(vc);
+    }
+
+    try {
+        await interaction.reply({ content: runCommand(text), flags: MessageFlags.Ephemeral });
+    } catch (err) {
+        console.error(`Slash command /${name} reply failed:`, err.message);
     }
 });
 

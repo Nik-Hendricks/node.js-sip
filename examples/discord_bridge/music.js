@@ -15,7 +15,8 @@ import path from "node:path";
 import os from "node:os";
 import { Readable } from "node:stream";
 
-const SPOTIFY_RE = /^https?:\/\/(open\.)?spotify\.com\/(track|album|playlist|artist|episode|show)\//i;
+const SPOTIFY_RE = /^https:\/\/(open\.)?spotify\.com\/(track|album|playlist|artist|episode|show)\//i;
+const SPOTIFY_TRACK_RE = /^https:\/\/(open\.)?spotify\.com\/track\/([A-Za-z0-9]+)/i;
 const AUDIO_EXT = new Set(["mp3", "flac", "ogg", "opus", "m4a", "wav", "webm", "mka", "aac", "wma", "aiff"]);
 
 // Stable cache key for a URL: Spotify track/episode IDs when available (so the
@@ -23,7 +24,34 @@ const AUDIO_EXT = new Set(["mp3", "flac", "ogg", "opus", "m4a", "wav", "webm", "
 function cacheKey(url) {
     const m = url.match(/^https?:\/\/(open\.)?spotify\.com\/(track|episode|album|playlist)\/([A-Za-z0-9]+)/);
     const base = m ? `${m[2]}_${m[3]}` : url;
-    return crypto.createHash("sha1").update(base).digest("hex").slice(0, 16);
+    // v2 salt: invalidates cache entries resolved by the old title-only
+    // YouTube search (some of which matched the wrong song).
+    return crypto.createHash("sha1").update(`v2:${base}`).digest("hex").slice(0, 16);
+}
+
+// YouTube search metadata (flat-playlist JSON): id, title, duration, channel,
+// view_count, live_status - enough to pick the RIGHT upload, not just the first.
+function ytSearch(query, max = 5) {
+    return new Promise((resolve, reject) => {
+        const q = String(query).replace(/"/g, "'");
+        const child = spawn("yt-dlp", ["-J", "--flat-playlist", "--no-warnings", `ytsearch${max}:"${q}"`], { stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        child.stdout.on("data", (d) => (out += d));
+        const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+        child.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+        });
+        child.on("close", (code) => {
+            clearTimeout(timer);
+            if (code !== 0) return reject(new Error(`ytsearch exited ${code}`));
+            try {
+                resolve((JSON.parse(out).entries || []).filter((e) => e && e.id));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    });
 }
 
 // 48 kHz stereo s16le = 192,000 bytes per second; one 20 ms frame of it:
@@ -167,9 +195,11 @@ export class MusicManager extends EventEmitter {
             const resolveTarget = /^https?:\/\//i.test(url) ? url : `ytsearch1:${url}`;
             const files = hit
                 ? hit
-                : SPOTIFY_RE.test(resolveTarget)
-                  ? await this.#resolveSpotify(resolveTarget)
-                  : await this.#resolveYtDlp(resolveTarget);
+                : SPOTIFY_TRACK_RE.test(resolveTarget)
+                  ? await this.#resolveSpotifyFast(resolveTarget)
+                  : SPOTIFY_RE.test(resolveTarget)
+                    ? await this.#resolveSpotify(resolveTarget)
+                    : await this.#resolveYtDlp(resolveTarget);
             // The placeholder may have been skipped past already (skip/stop).
             const at = this.queue.findIndex((q) => q.id === item.id);
             if (at === -1) {
@@ -200,6 +230,7 @@ export class MusicManager extends EventEmitter {
             item.error = err.message;
             console.warn(`Could not queue ${url}: ${err.message}`);
             this.emit("queue");
+            this.#advance(); // don't let a failed head block the rest of the queue
         }
     }
 
@@ -302,20 +333,155 @@ export class MusicManager extends EventEmitter {
         this.emit("queue");
     }
 
-    #resolveSpotify(url) {
-        return withLock(() => {
-            fs.mkdirSync(this.cacheDir, { recursive: true });
+    // Fast path for Spotify track links: the public oEmbed endpoint returns
+    // the track title in ~200ms with no auth, and we search YouTube for it
+    // directly with yt-dlp. That skips spotDL's whole pipeline (its secret
+    // fetches alone cost ~10s). Falls back to spotDL on any failure.
+    #resolveSpotifyFast(url) {
+        return withLock(() => this.#resolveSpotifyViaSearch(url));
+    }
+
+    async #resolveSpotifyViaSearch(url) {
+        try {
+            // oEmbed is public and fast (~200ms) but intermittently 504s under
+            // load; retry a couple of times before giving up.
+            let title = "";
+            let lastErr;
+            for (let attempt = 0; attempt < 3 && !title; attempt++) {
+                if (attempt) await new Promise((r) => setTimeout(r, 400 * attempt));
+                try {
+                    title = await this.#oembedTitle(url);
+                } catch (err) {
+                    lastErr = err;
+                }
+            }
+            if (!title) throw lastErr || new Error("oembed gave no title");
+            // Title alone is a weak search key ("Next Question" matched a
+            // political commentary video). Pull artist + duration from the
+            // embed page so we can score YouTube candidates properly.
+            const meta = await this.#embedMeta(url).catch(() => ({ artist: "", durationSec: 0 }));
+            const query = meta.artist ? `${meta.artist} - ${title}` : title;
+            // Pick the best-matching upload instead of trusting search rank:
+            // duration vs Spotify is the strongest signal (covers/lives/mashups
+            // rarely match to the second), plus title/channel sanity + views.
+            let target = `ytsearch1:"${query}"`;
+            try {
+                const entries = await ytSearch(query, 5);
+                const best = this.#pickCandidate(entries, { ...meta, title });
+                if (best) {
+                    target = `https://www.youtube.com/watch?v=${best.id}`;
+                    console.log(`Matched "${title}" -> "${best.title}" [${best.id}] (${best.duration}s vs spotify ${Math.round(meta.durationSec)}s)`);
+                }
+            } catch (err) {
+                console.warn(`YouTube candidate search failed: ${err.message}; using plain search`);
+            }
             const dir = fs.mkdtempSync(path.join(this.cacheDir, "sp-"));
-            const args = [
-                url,
-                "--output", dir,
-                "--format", "mp3",
-                "--overwrite", "skip",
-                "--no-cache",
-                "--cache-path", dir + ".cache",
-            ];
-            return run("spotdl", args).then(() => this.#collect(dir));
-        });
+            const template = path.join(dir, "%(playlist_index|0)03d - %(title).80s [%(id)s].%(ext)s");
+            await run("yt-dlp", ["-f", "bestaudio/best", "--no-playlist", "--no-progress", "-o", template, target]);
+            const files = this.#collect(dir);
+            console.log(`Fast-resolved Spotify track via oEmbed: "${query}"`);
+            return files;
+        } catch (err) {
+            console.warn(`Fast Spotify resolve failed (${err.message}); falling back to spotDL`);
+            return this.#resolveSpotifyNow(url);
+        }
+    }
+
+    // Artist name + duration (ms -> s) for a track, scraped from the public
+    // embed page's JSON state.
+    async #embedMeta(url) {
+        const m = url.match(/spotify\.com\/(?:intl-[a-z]{2}-)?track\/([A-Za-z0-9]+)/i);
+        if (!m) return { artist: "", durationSec: 0 };
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        try {
+            const res = await fetch(`https://open.spotify.com/embed/track/${m[1]}`, { signal: ctrl.signal });
+            if (!res.ok) return { artist: "", durationSec: 0 };
+            const html = await res.text();
+            const am = html.match(/"artists":\[\{"name":"((?:[^"\\]|\\.)+)"/);
+            const dm = html.match(/"duration":([0-9]+)/);
+            return {
+                artist: am ? JSON.parse(`"${am[1]}"`) : "",
+                durationSec: dm ? Number(dm[1]) / 1000 : 0,
+            };
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    // Score YouTube search candidates against the Spotify track and return the
+    // best one (or null if there were no candidates).
+    #pickCandidate(entries, meta) {
+        if (!entries.length) return null;
+        const words = String(meta.title || "")
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((w) => w.length > 3);
+        let best = null;
+        let bestScore = -Infinity;
+        for (const e of entries) {
+            let s = 0;
+            const t = String(e.title || "").toLowerCase();
+            // Duration match is the strongest signal: the official upload (or a
+            // faithful audio upload) matches Spotify to within a few seconds;
+            // covers/lives/mashups/edits usually don't.
+            if (meta.durationSec && e.duration) {
+                const diff = Math.abs(e.duration - meta.durationSec);
+                if (diff <= 3) s += 100;
+                else if (diff <= 10) s += 60;
+                else if (diff <= 30) s += 20;
+                else s -= 40;
+            }
+            // Live streams / premieres are almost never what was queued.
+            if (e.live_status && e.live_status !== "not_live") s -= 500;
+            // Title sanity: contains the artist and/or the song's words.
+            if (meta.artist && t.includes(meta.artist.toLowerCase())) s += 25;
+            if (words.length) {
+                const hits = words.filter((w) => t.includes(w)).length;
+                s += Math.min(20, hits * 5);
+            }
+            // Official artist channel is a good sign.
+            if (meta.artist && String(e.channel || "").toLowerCase().includes(meta.artist.toLowerCase())) s += 20;
+            // View count as a weak tie-breaker (log scale, capped).
+            s += Math.min(10, Math.log10((e.view_count || 1) + 1));
+            if (s > bestScore) {
+                bestScore = s;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    #oembedTitle(url) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        return fetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`, { signal: ctrl.signal })
+            .then(async (res) => {
+                if (!res.ok) throw new Error(`oembed HTTP ${res.status}`);
+                const j = await res.json();
+                return (j && j.title) || "";
+            })
+            .finally(() => clearTimeout(timer));
+    }
+
+    #resolveSpotify(url) {
+        return withLock(() => this.#resolveSpotifyNow(url));
+    }
+
+    // The actual spotDL run - no lock here, so callers that already hold the
+    // lock (the fast-path fallback) can use it without deadlocking.
+    #resolveSpotifyNow(url) {
+        fs.mkdirSync(this.cacheDir, { recursive: true });
+        const dir = fs.mkdtempSync(path.join(this.cacheDir, "sp-"));
+        const args = [
+            url,
+            "--output", dir,
+            "--format", "mp3",
+            "--overwrite", "skip",
+            "--no-cache",
+            "--cache-path", dir + ".cache",
+        ];
+        return run("spotdl", args).then(() => this.#collect(dir));
     }
 
     #resolveYtDlp(url) {
@@ -347,12 +513,17 @@ export class MusicManager extends EventEmitter {
 
     #advance() {
         if (!this.active || this.proc) return;
-        while (this.queue.length && this.queue[0].state !== "ready") {
+        // Drop FAILED items from the front - but NEVER items that are still
+        // resolving: those get eaten here and lost forever when their promise
+        // finally lands (findIndex -> -1). Wait for them instead; enqueue()
+        // calls #advance again when they resolve or fail.
+        while (this.queue.length && this.queue[0].state === "failed") {
             const bad = this.queue.shift();
             this.#cleanupFile(bad.file);
-            if (bad.state === "failed") this.emit("queue");
+            this.emit("queue");
         }
-        if (this.queue.length === 0) return;
+        if (!this.queue.length) return;
+        if (this.queue[0].state === "resolving") return;
         const item = this.queue.shift();
         this.current = item;
         this.paused = false;
