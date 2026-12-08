@@ -11,7 +11,7 @@ import {
     EndBehaviorType,
     StreamType,
 } from "@discordjs/voice";
-import prism from "prism-media";
+import OpusScript from "opusscript";
 import { FRAME } from "./rtp.js";
 
 const MAX_QUEUE = FRAME * 10; // keep at most 200 ms per speaker so delay can't build up
@@ -143,12 +143,21 @@ export class DiscordBridge {
         const opus = this.connection.receiver.subscribe(userId, {
             end: { behavior: EndBehaviorType.AfterSilence, duration: 500 },
         });
-        const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
-        opus.pipe(decoder);
-        decoder.on("data", (pcm) => queue.push(downsample(pcm)));
-        decoder.on("error", (err) => console.warn("Opus decode error:", err.message));
+        // Decode packet by packet so one bad packet is skipped instead of
+        // breaking the stream (a piped decoder stops at its first error).
+        const decoder = new OpusScript(48000, 2, OpusScript.Application.AUDIO);
+        let badPackets = 0;
+        opus.on("data", (packet) => {
+            try {
+                queue.push(downsample(decoder.decode(packet)));
+            } catch {
+                badPackets++;
+            }
+        });
         opus.on("error", (err) => console.warn("Discord receive error:", err.message));
-        opus.once("end", () => {
+        opus.once("close", () => {
+            if (badPackets) console.warn(`Skipped ${badPackets} undecodable Opus packet(s) from ${userId}`);
+            decoder.delete();
             if (this.speakers.get(userId) === queue) this.speakers.delete(userId);
         });
     }
