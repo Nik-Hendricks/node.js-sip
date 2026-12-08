@@ -1,0 +1,76 @@
+# SIP to Discord voice bridge
+
+Call your SIP number, choose a server and a voice channel on the keypad, and a Discord bot joins that channel for you. You hear everyone in the channel, and they hear you.
+
+This example registers as a SIP client with your provider and uses node.js-sip for signalling and G.711 encoding. It has its own `package.json`, so the Discord packages it needs are never installed with the library.
+
+## How a call works
+
+1. **Choose a server.** A spoken menu lists the servers the bot is in. This step is skipped if there is only one.
+2. **Choose a voice channel.** A spoken menu lists the voice channels where the bot can view, connect and speak. This step is skipped if there is only one.
+3. **Talk.** The bot joins the channel and passes audio both ways.
+
+| Key | What it does |
+| --- | --- |
+| 1–9 | Choose an option. Menus repeat until you press a key. |
+| `*` | Go back one screen. In a channel, the bot leaves it and you return to the channel list. |
+| `#` | Hang up. The bot leaves the channel. |
+
+## Requirements
+
+- **Node.js 22.12 or newer.** `@discordjs/voice` requires it, although the library itself supports Node 18.
+- **A speech engine for the menus.** Windows and macOS already have one. On Linux, install `espeak-ng` (for example `sudo apt install espeak-ng`).
+- **A SIP account** that can receive calls, such as a number from a SIP provider.
+- **A Discord bot.** In the [Discord Developer Portal](https://discord.com/developers/applications), create an application, add a bot and copy its token. Invite it to your servers with the `bot` scope and the **View Channels**, **Connect** and **Speak** permissions. It needs no privileged intents.
+
+## Setup
+
+From this folder:
+
+```bash
+npm install
+cp .env.example .env
+```
+
+Fill in `.env`:
+
+| Variable | What it is |
+| --- | --- |
+| `SIP_USERNAME`, `SIP_PASSWORD` | Your SIP account login |
+| `SIP_SERVER` | Your SIP provider's server, for example `sip.callcentric.net` |
+| `SIP_PORT` | The provider's SIP port, usually `5060` |
+| `SIP_LOCAL_IP` | This computer's IP address on your network. The caller's audio is sent here. |
+| `RTP_PORT` | Optional. The UDP port for call audio. If unset, a random port from 20000–29999 is used. |
+| `DISCORD_TOKEN` | Your bot's token |
+
+## Run
+
+```bash
+npm start
+```
+
+Wait until both of these lines appear, then call your SIP number:
+
+```
+Discord: logged in as YourBot#1234
+SIP: registered as <your username>. Call that number to start.
+```
+
+## Files
+
+| File | What it does |
+| --- | --- |
+| `index.js` | Registers with your SIP provider, answers calls, runs the menus and handles keypad presses. |
+| `rtp.js` | Sends and receives the call audio (G.711 µ-law RTP) and decodes keypad presses (RFC 2833). |
+| `discord-bridge.js` | Joins the voice channel, sends the caller's audio into it, and mixes everyone speaking into one stream for the phone. |
+| `tts.js` | Turns menu text into speech with the operating system's speech engine and caches each prompt after its first use. |
+
+Call audio is handled in `rtp.js` instead of `RTP.Session`, because the bridge needs live two-way audio and has to switch between menu prompts and the channel. `RTP.Session` plays a file on a loop.
+
+## Limitations
+
+- One call at a time. A second caller is answered and then hung up straight away.
+- Each menu lists at most 9 servers or channels.
+- Stage channels are not offered.
+- When you press `#`, the hangup message is built the same way as in `examples/ivr_env_test.js`. If your provider rejects it, the bot still leaves Discord, but the phone line may stay open until you hang up.
+- If no audio reaches you on a call, check that `SIP_LOCAL_IP` is correct and that your firewall allows UDP on `RTP_PORT`.

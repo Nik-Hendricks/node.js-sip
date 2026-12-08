@@ -101,6 +101,10 @@ SIP_LOCAL_PORT=0
 
 `examples/b2bua_local_ivr_test.js` creates a 127.0.0.1 UAS, routes a local client to an IVR endpoint, and verifies the call remains alive beyond the external 4-second symptom. This test isolates the library from carrier and handset behavior.
 
+### SIP to Discord voice bridge
+
+`examples/discord_bridge/` answers calls to your registered number with a spoken IVR: choose a Discord server, then a voice channel, and a bot joins it and bridges audio both ways (`*` goes back, `#` hangs up). It has its own `package.json` for the Discord dependencies and needs Node.js 22.12 or newer. See its [README](examples/discord_bridge/README.md) for setup.
+
 ## RTP notes
 
 - Direct raw media uses 160-byte, 20 ms, 8 kHz, G.711 uLaw payloads.
