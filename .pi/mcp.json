@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "phone": {
+      "command": "node",
+      "args": ["examples/phone_mcp_server.js"],
+      "description": "Live SIP telephony: dial/call the outside world through the registered provider, drive arbitrary agent-authored IVR menus (DTMF), and bridge live 8 kHz mu-law voice over a TCP socket (examples/talk_bridge.js)."
+    }
+  }
+}

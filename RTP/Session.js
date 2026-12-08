@@ -9,6 +9,8 @@ class Session{
     constructor(props){
         this.call_id = props.call_id;
         this.sdp = props.sdp;
+        // audio_source: 'live' = outbound frames come from pushUlaw(), not a file.
+        this.audio_source = props.audio_source || null;
         this.audio_file = props.audio_file || path.join(__dirname, '..', 'sounds', 'test.mp3');
         this.loop = (props.loop === undefined) ? true : (props.loop !== false && props.loop !== 0 && props.loop !== 'false');
         this.listen_sdp = props.listen_sdp;
@@ -43,6 +45,16 @@ class Session{
         this.telephone_event_payload_types = new Set();
         this.dtmf_events = [];
         this.on_dtmf = null;
+        // Live-audio plumbing:
+        //   on_audio: callback for decoded inbound G.711 voice ({pcm: s16le 8k mono})
+        //   _inbound_audio_pts: payload types seen in any remote SDP -> 'ulaw'|'alaw'
+        //   _live_out: live outbound push state (see startLivePush/pushUlaw)
+        this.on_audio = null;
+        this._inbound_audio_pts = new Map();
+        this._audio_sdp_cache = null;
+        this._live_out = null;
+        this._live_pending = Buffer.alloc(0);
+        this._live_warned = false;
         this.listen_bind_ip = props.listen_bind_ip || require('../utils').getLocalIpAddress();
         if (typeof props.dtmf_callback === 'function') {
             this.on_dtmf = props.dtmf_callback;
@@ -77,11 +89,11 @@ class Session{
         // advertised listen port.
         if (this.listen_ip && this.listen_port) {
             this.rtp_socket.bind(this.listen_port, this.listen_bind_ip, () => {
-                this._spawnOutbound();
+                if (this.audio_source !== 'live') this._spawnOutbound();
                 finishStart();
             });
         } else {
-            this._spawnOutbound();
+            if (this.audio_source !== 'live') this._spawnOutbound();
             finishStart();
         }
     }
@@ -129,6 +141,8 @@ class Session{
         }
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
+        this._live_out = null;
+        this._live_pending = Buffer.alloc(0);
         if (this.outbound_socket && !this._outbound_shared) {
             try { this.outbound_socket.close(); } catch (e) { /* ignore */ }
         }
@@ -212,6 +226,13 @@ class Session{
         });
         if (typeof this.outbound_interval?.unref === 'function') this.outbound_interval.unref();
         if (this.outbound_rtcp_port && this.outbound_rtcp_port > 0) {
+            this._startRtcpSenderReport(socket, targetIp);
+        }
+    }
+
+    // Periodic RTCP sender reports for whatever outbound stream is running
+    // (file mode and live-push mode share this).
+    _startRtcpSenderReport(socket, targetIp){
             this.rtcp_timer = setInterval(() => {
                 if (!this.outbound_socket) return;
                 const rtcp = Buffer.allocUnsafe(28);
@@ -231,6 +252,188 @@ class Session{
             }, 5000);
             if (typeof this.rtcp_timer?.unref === 'function') this.rtcp_timer.unref();
         }
+
+    // ---------- Live (agent-driven) audio ----------
+    //
+    // File mode streams a fixed prompt; live mode sends exactly what the app
+    // pushes via pushUlaw() (e.g. TTS output), paced at one 160-byte (20 ms)
+    // frame per tick, with G.711 silence when starved. Inbound voice is
+    // decoded to 16-bit PCM through audioInput().
+
+    // Map RTP payload types -> G.711 law, unioned across every SDP we see
+    // (our offer, the provider's 200 OK / INVITE, re-INVITEs).
+    _parseAudioPayloadTypes(sdp){
+        if (typeof sdp !== 'string') return;
+        const re = /a=rtpmap:(\d+)\s+(PCMU|ULAW|PCMA|ALAW)\b/gi;
+        let m;
+        while ((m = re.exec(sdp)) !== null) {
+            const name = m[2].toUpperCase();
+            this._inbound_audio_pts.set(parseInt(m[1], 10), (name === 'PCMA' || name === 'ALAW') ? 'alaw' : 'ulaw');
+        }
+    }
+
+    // Subscribe to decoded inbound voice. callback receives
+    // {codec:'ulaw'|'alaw', payload: Buffer (wire bytes), pcm: Buffer (s16le 8k mono), sequence, from, port, time}.
+    audioInput(callback){
+        this.on_audio = (typeof callback === 'function') ? callback : null;
+        return this;
+    }
+
+    _handleRtpAudio(msg, pt, payload_offset, rinfo){
+        if (msg.length < payload_offset) return;
+        const law = this._inbound_audio_pts.get(pt) || 'ulaw';
+        const table = law === 'alaw' ? G711.ALAW_DECODE : G711.MU_DECODE;
+        const payload = msg.slice(payload_offset);
+        const pcm = Buffer.allocUnsafe(payload.length * 2);
+        for (let i = 0; i < payload.length; i++) {
+            pcm.writeInt16LE(table[payload[i] & 0xff], i * 2);
+        }
+        if (typeof this.on_audio === 'function') {
+            try {
+                this.on_audio({
+                    codec: law,
+                    payload,
+                    pcm,
+                    sequence: (msg[2] << 8) | msg[3],
+                    from: rinfo.address,
+                    port: rinfo.port,
+                    time: this.last_packet_at,
+                });
+            } catch (e) {
+                // A broken app callback must be visible, not silent.
+                console.error('[RTP] on_audio callback error:', e && e.message ? e.message : e);
+            }
+        }
+    }
+
+    // Start live outbound mode: RTP frames are sourced from pushUlaw() instead
+    // of a file. Requires the remote SDP (this.sdp) so we know where to send.
+    startLivePush(){
+        this._killOutboundSync();
+        if (typeof this.sdp !== 'string' || !this.sdp.trim()) {
+            throw new Error('startLivePush requires the remote SDP (session.sdp) to know where to send media');
+        }
+        let parsed_sdp;
+        try { parsed_sdp = Parser.parse(this.sdp); } catch (e) {
+            console.error('[RTP] live push failed to parse SDP:', e && e.message ? e.message : e);
+            return {type: 'SESSION_ERROR', error: e};
+        }
+        if (!parsed_sdp || !parsed_sdp.ip || !parsed_sdp.port) {
+            return {type: 'SESSION_ERROR', error: new Error('invalid remote SDP for live push')};
+        }
+        const rtcpMatch = this.sdp.match(/a=rtcp:(\d+)/i);
+        this.outbound_rtcp_port = rtcpMatch ? parseInt(rtcpMatch[1], 10) : parsed_sdp.port + 1;
+        const g711_codec = this._pickG711Codec(parsed_sdp.codecs) || {name: 'PCMU', id: 0};
+        const wants_pcma = String(g711_codec.name).toUpperCase() === 'PCMA';
+        // Share the listener socket when available so our RTP source port equals
+        // the advertised port (symmetric-RTP friendly), same as file mode.
+        const socket = this.rtp_socket || require('dgram').createSocket('udp4');
+        this._outbound_shared = Boolean(this.rtp_socket);
+        this.outbound_socket = socket;
+        this.outbound_offset = 0;
+        this.outbound_packet_count = 0;
+        this.outbound_octet_count = 0;
+        this.outbound_send_count = 0;
+        const payloadSize = 160;
+        const payload = Buffer.allocUnsafe(payloadSize);
+        const packet = Buffer.allocUnsafe(12 + payload.length);
+        packet[0] = 0x80;
+        packet[1] = parseInt(g711_codec.id, 10) & 0x7f;
+        packet.writeUInt32BE(this.outbound_ssrc >>> 0, 8);
+        // G.711 silence codes: mu-law 0xff, A-law 0xd5. When
+        // LIVE_COMFORT_NOISE != '0', fill the starved path with low-level noise
+        // instead of pure silence: many providers silence-suppress consecutive
+        // silence packets and clip the first ~100-300 ms of real speech that
+        // follows. Low-level comfort noise keeps the media path "active".
+        const silence = Buffer.alloc(payloadSize, wants_pcma ? 0xd5 : 0xff);
+        const comfort = this._makeComfortNoise(payloadSize, wants_pcma);
+        this._live_out = {target_ip: parsed_sdp.ip, target_port: parsed_sdp.port, wants_pcma, silence, comfort};
+        const sendOne = () => {
+            if (!this.outbound_socket || !this._live_out) return;
+            let frame;
+            if (this._live_pending.length >= payloadSize) {
+                frame = this._live_pending.slice(0, payloadSize);
+                this._live_pending = this._live_pending.length > payloadSize ? this._live_pending.slice(payloadSize) : Buffer.alloc(0);
+            } else if (comfort && String(process.env.LIVE_COMFORT_NOISE || '1') !== '0') {
+                // cycle through the 1 s noise buffer in exact payloadSize frames
+                const off = this._comfort_offset || 0;
+                if (off + payloadSize <= comfort.length) {
+                    frame = comfort.slice(off, off + payloadSize);
+                } else {
+                    frame = Buffer.concat([comfort.slice(off), comfort.slice(0, payloadSize - (comfort.length - off))]);
+                }
+                this._comfort_offset = (off + payloadSize) % comfort.length;
+            } else {
+                frame = silence;
+            }
+            if (wants_pcma) frame = G711.transcode(frame, 'ulaw', 'alaw');
+            payload.set(frame.length === payloadSize ? frame : Buffer.concat([frame, silence.slice(0, payloadSize - frame.length)]));
+            packet.writeUInt16BE(this.outbound_seq & 0xffff, 2);
+            packet.writeUInt32BE(this.outbound_timestamp >>> 0, 4);
+            payload.copy(packet, 12);
+            try { socket.send(packet, 0, packet.length, this._live_out.target_port, this._live_out.target_ip); } catch (e) { /* ignore */ }
+            this.outbound_seq = (this.outbound_seq + 1) & 0xffff;
+            this.outbound_timestamp = (this.outbound_timestamp + 160) >>> 0;
+            this.outbound_packet_count++;
+            this.outbound_send_count++;
+            this.outbound_octet_count += payload.length;
+        };
+        sendOne();
+        this.outbound_interval = setInterval(sendOne, 20);
+        if (typeof this.outbound_interval?.unref === 'function') this.outbound_interval.unref();
+        if (this.outbound_rtcp_port && this.outbound_rtcp_port > 0) {
+            this._startRtcpSenderReport(socket, parsed_sdp.ip);
+        }
+        console.log('[RTP] live outbound push started:', {
+            target: `${parsed_sdp.ip}:${parsed_sdp.port}`,
+            codec: String(g711_codec.name).toUpperCase(),
+            payload_type: packet[1],
+        });
+        return {type: 'SESSION_LIVE_STARTED', remote_ip: parsed_sdp.ip, remote_port: parsed_sdp.port, codec: String(g711_codec.name).toUpperCase()};
+    }
+
+    // Queue live outbound audio (raw 8 kHz mu-law, any chunking). Oldest audio
+    // beyond ~4 s is dropped so a bursty producer can't inflate latency forever.
+    pushUlaw(chunk){
+        if (!this._live_out) {
+            if (!this._live_warned) {
+                this._live_warned = true;
+                console.warn('[RTP] pushUlaw() before startLivePush(); audio dropped. Call startLivePush() once the remote SDP is known.');
+            }
+            return 0;
+        }
+        if (!Buffer.isBuffer(chunk) || chunk.length === 0) return 0;
+        let pending = this._live_pending.length ? Buffer.concat([this._live_pending, chunk]) : chunk;
+        const MAX_PENDING = 4 * 8000; // ~4 s of G.711
+        if (pending.length > MAX_PENDING) pending = pending.slice(pending.length - MAX_PENDING);
+        this._live_pending = pending;
+        return chunk.length;
+    }
+
+    // Low-level noise buffer (~-45 dBFS) used to keep the provider's media path
+    // "active" during dead air (defeats silence suppression clipping). Returns
+    // null when disabled.
+    _makeComfortNoise(payloadSize, wants_pcma){
+        if (String(process.env.LIVE_COMFORT_NOISE || '1') === '0') return null;
+        const n = 8000; // 1 s at 8 kHz, cycled — avoids an audible 20 ms loop
+        const buf = Buffer.alloc(n);
+        let prev = 0;
+        for (let i = 0; i < n; i++) {
+            // lightly smoothed white noise at ~-48 dBFS (barely-there room tone;
+            // hot enough to keep providers from silence-suppressing the path)
+            const white = (Math.random() * 2 - 1) * 0.004;
+            prev = prev * 0.7 + white * 0.3;
+            const s16 = Math.max(-32768, Math.min(32767, Math.round(prev * 32767)));
+            buf[i] = wants_pcma ? G711.linear2alaw(s16) : G711.linear2ulaw(s16);
+        }
+        return buf;
+    }
+
+    stopLivePush(){
+        if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
+        if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
+        this._live_out = null;
+        this._live_pending = Buffer.alloc(0);
     }
 
     // Pick the G.711 codec the remote SDP negotiated for our raw .ulaw
@@ -249,6 +452,12 @@ class Session{
 
     _spawnOutbound(){
         this._killOutboundSync();
+
+        if (this.audio_source === 'live' && !this.audio_file) {
+            // Live mode: outbound frames are pushed by the app via pushUlaw()
+            // once the remote SDP is known (startLivePush()).
+            return {type: 'SESSION_OUTBOUND_LIVE'};
+        }
 
         if (typeof this.audio_file === 'string' && this.audio_file.endsWith('.ulaw')) {
             let parsed_sdp;
@@ -336,6 +545,7 @@ class Session{
         }
         this.on_packet = null;
         this._last_dtmf_end = null;
+        this.on_audio = null;
         this._killFfmpeg();
         if (this.outbound_interval) { clearInterval(this.outbound_interval); this.outbound_interval = null; }
         if (this.rtcp_timer) { clearInterval(this.rtcp_timer); this.rtcp_timer = null; }
@@ -415,19 +625,24 @@ class Session{
             const pt = msg[1] & 0x7f;
             this.received_payload_types.set(pt, (this.received_payload_types.get(pt) || 0) + 1);
         }
-        // Lazily absorb any telephone-event payload types the current remote SDP
-        // declares, so a direct `session.sdp = ...` assignment or a mid-call
-        // re-INVITE with a different PT still decodes.
+        // Lazily absorb any telephone-event / audio payload types the current
+        // remote SDP declares, so a direct `session.sdp = ...` assignment or a
+        // mid-call re-INVITE with different PT numbering still decodes.
         if (this.sdp !== this._dtmf_sdp_cache) {
             this._dtmf_sdp_cache = this.sdp;
             this._parseTelephoneEventTypes(this.sdp);
+            this._parseAudioPayloadTypes(this.sdp);
         }
         const pt = msg[1] & 0x7f;
-        if (!this.telephone_event_payload_types.has(pt)) return;
+        const is_dtmf = this.telephone_event_payload_types.has(pt);
+        const is_audio = Boolean(this.on_audio) && this._inbound_audio_pts.has(pt);
+        if (!is_dtmf && !is_audio) return;
 
         // RFC 3550 header: CC field adds 4 bytes of CSRC before the payload.
         const cc = msg[0] & 0x0f;
         const payloadOffset = 12 + cc * 4;
+        if (is_audio) this._handleRtpAudio(msg, pt, payloadOffset, rinfo);
+        if (!is_dtmf) return;
         if (msg.length < payloadOffset + 4) return;
 
         const eventCode = msg[payloadOffset];

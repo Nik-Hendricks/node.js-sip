@@ -13,6 +13,26 @@ This workspace has been hardened for the available test flow:
 - `examples/b2bua_local_ivr_test.js` proves a local 127.0.0.1 client-to-IVR call can be acknowledged and kept alive past the 4-second range observed on the external CallCentric test.
 - The IVR environment test in `examples/ivr_env_test.js` uses UDP, direct G.711 uLaw RTP, RTCP sender reports, and loopback-safe NAT binding via the local configured `SIP_LOCAL_IP`.
 
+## Live agent calling (phone MCP + live bridge)
+
+### Autonomous voice conversation (the fast path)
+
+Three supervised daemons turn the SIP bridge into a self-driving phone agent:
+
+1. `examples/live_agent_bridge.js` — SIP/UAC: registers, answers inbound, DTMF→IvrFlow, live-audio TCP socket (`:8100`, raw 8 kHz mu-law duplex).
+2. `examples/voice_daemon.py` — resident STT (vosk, endpointing → `/tmp/utterances.log`) + resident neural TTS (piper, control port `:8101`, one line of text = one spoken sentence).
+3. `examples/converse_daemon.py` — the brain: tails finalized utterances, asks the local ollama model (default `qwen4:latest`), and speaks the reply sentence-by-sentence through the TTS daemon. Logs every turn to `/tmp/conversation.log`.
+
+Bring the stack up with `npm run phone:up` (or the individual `examples/supervisors/*_supervise.sh` scripts). Call the DID; talk; answers arrive ~2–4 s after you finish speaking — no human in the loop. Swap the brain with `CONVERSE_MODEL=...`, the voice with `PIPER_VOICE=...`, the STT with `VOSK_MODEL=...`.
+
+### Programmatic control (MCP / JSON-line)
+
+`examples/live_agent_bridge.js` also speaks a JSON-line control protocol (stdin/stdout): `status`, `dial`, `hangup`, `load_menu`, `play`, `audio_mode`, `stats`. `examples/phone_mcp_server.js` wraps it for pi (tools: `phone_status`, `phone_dial`, `phone_hangup`, `phone_stats`, `phone_list_menus`, `phone_load_menu`, `phone_play`, `phone_audio_mode`); project config ships at `.pi/mcp.json`.
+
+Arbitrary agent-authored IVR menus live in `examples/ivr_menus/*.json` (`demo.json` ships a main-menu/sub-menus/collect example); prompts are raw `.ulaw` files named after states, generated with `examples/ivr_menus/generate.sh`. `examples/hear.sh` transcribes call recordings on demand; `examples/talk.sh` speaks through the neural voice.
+
+Audio deliberately does NOT flow through MCP (40 packets/s per direction is the wrong shape for JSON-RPC); MCP controls the call, the TCP socket carries the voice.
+
 ## Features
 
 - UDP SIP transport.

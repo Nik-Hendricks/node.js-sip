@@ -1,0 +1,78 @@
+{
+  "name": "demo",
+  "description": "Arbitrary agent-authored IVR menu. States map 1:1 onto SIP.IvrFlow. Each state's prompt resolves to <prompt>.ulaw in examples/ivr_menus/ (falling back to examples/ivr_prompts/). Edit this file while a call is up and send {\"cmd\":\"load_menu\",\"name\":\"demo\"} to hot-swap the menu.",
+  "initial": "main",
+  "states": {
+    "main": {
+      "prompt": "main",
+      "digits": {
+        "1": { "state": "sales" },
+        "2": { "state": "support" },
+        "3": { "state": "billing" },
+        "4": { "state": "accounting" },
+        "*": { "state": "help" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "invalid" }
+      },
+      "timeout": { "ms": 12000, "maxRetries": 2, "giveUp": { "hangup": "timeout" } }
+    },
+    "sales": {
+      "prompt": "sales",
+      "digits": {
+        "#": { "state": "main" },
+        "*": { "state": "main" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "main" }
+      },
+      "timeout": { "maxRetries": 1, "giveUp": { "state": "main" } }
+    },
+    "support": {
+      "prompt": "support",
+      "digits": {
+        "#": { "state": "main" },
+        "*": { "state": "main" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "main" }
+      },
+      "timeout": { "maxRetries": 1, "giveUp": { "state": "main" } }
+    },
+    "billing": {
+      "prompt": "billing",
+      "digits": {
+        "#": { "state": "main" },
+        "*": { "state": "main" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "main" }
+      },
+      "timeout": { "maxRetries": 1, "giveUp": { "state": "main" } }
+    },
+    "accounting": {
+      "prompt": "accounting",
+      "collect": { "max": 10, "interDigitMs": 3000, "min": 1 },
+      "digits": {
+        "0": { "hangup": "goodbye" }
+      },
+      "timeout": { "maxRetries": 1, "giveUp": { "state": "main" } }
+    },
+    "help": {
+      "prompt": "help",
+      "digits": {
+        "#": { "state": "main" },
+        "*": { "state": "main" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "invalid" }
+      },
+      "timeout": { "maxRetries": 1, "giveUp": { "state": "main" } }
+    },
+    "invalid": {
+      "prompt": "invalid",
+      "digits": {
+        "#": { "state": "main" },
+        "*": { "state": "main" },
+        "0": { "hangup": "goodbye" },
+        "default": { "state": "main" }
+      },
+      "timeout": { "maxRetries": 0, "giveUp": { "state": "main" } }
+    }
+  }
+}

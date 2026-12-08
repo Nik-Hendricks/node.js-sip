@@ -8,7 +8,12 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "test:server": "node examples/voip_server.js"
+    "test:server": "node examples/voip_server.js",
+    "bridge": "node examples/live_agent_bridge.js",
+    "mcp:phone": "node examples/phone_mcp_server.js",
+    "talk": "node examples/talk_bridge.js",
+    "phone:up": "bash examples/supervisors/bridge_supervise.sh & bash examples/supervisors/voice_supervise.sh & bash examples/supervisors/converse_supervise.sh &",
+    "phone:down": "bash examples/supervisors/kill_voice.sh; echo 'bridge: kill by pid from /tmp/*.pid'"
   },
   "repository": {
     "type": "git",
