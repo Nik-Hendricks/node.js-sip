@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `examples/discord_bridge/`: call your SIP number to join a Discord voice
+  channel through a bot. A spoken keypad IVR picks the server and channel
+  (skipping either when there is only one choice), with `*` to go back and
+  `#` to hang up. Self-contained, with its own `package.json`; the library
+  gains no dependencies.
+
 ## 1.1.0
 
 ### Added
