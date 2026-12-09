@@ -3,6 +3,23 @@
 ## Unreleased
 
 ### Fixed
+- Discord bridge: the music player no longer kills itself. `@discordjs/voice`
+  defaults to `maxMissedFrames: 5` - five empty 20ms polls in a row and the
+  player calls `stop()` on itself permanently (this was the intermittent
+  "music won't play": encoder init, TTS synthesis and queue gaps all tripped
+  it). Live streams now use `maxMissedFrames: Infinity` - missed frames are
+  silence glitches, not a death sentence.
+- Discord bridge: `$skip` actually skips now. `finish()` guarded with
+  `if (this.proc !== proc) return`, but `skip()` nulls `this.proc` before the
+  killed process's close event fires, so the guard always bailed and the queue
+  never advanced. Broken since the original music-bot commit.
+- Discord bridge: music and TTS announcements now share ONE audio stream.
+  `@discordjs/voice` does not mix multiple subscribed players — they fight
+  over the connection's send stream and one is silently dropped (you always
+  heard exactly one of the two). Speech is now mixed into the music pump at
+  the sample level (MusicManager.injectSpeech, with the music ducked while
+  the bot talks), the realtime pump runs for the whole attachment so `$say`
+  works with an empty queue, and queuing a track while paused auto-resumes.
 - Discord bridge music pause/resume: pausing no longer starves the Discord
   audio player. While paused the pump now pushes silence frames instead of
   stalling the stream, so resuming is instant and the voice connection stays
@@ -10,6 +27,18 @@
   toggle to make future control-flow bugs obvious.
 
 ### Added
+- Discord bridge: human-like neural TTS. The voice-channel speech and IVR
+  prompts now use edge-tts neural voices (`TTS_ENGINE`, `TTS_VOICE` in .env,
+  default en-US-AndrewNeural) with automatic espeak-ng fallback when the
+  network is down. `tts.js` gained a pluggable backend selection.
+- Discord bridge voice-channel speech + rich presence: the bot now speaks
+  TTS announcements out loud in the voice channel ("Now playing …" on every
+  new track), posts a rich embed (title, link, YouTube/Spotify art) in the
+  server's text channel, shows "Listening to Now playing: …" as its Discord
+  status, and gained a `$say <text>` chat command / `/say` slash command to
+  speak anything on demand. `tts.js` exports `speak48k()` (48 kHz stereo for
+  Discord) alongside the phone-line `speak()`; `DiscordBridge.speak()` plays
+  it through a dedicated audio player.
 - Discord bridge music mode: queue Spotify/YouTube tracks (`$play <url|search>`),
   controlled from the phone keypad in-channel (1 pause, 2 skip, 3 stop, 0 loop),
   from Discord chat (`$play`, `$skip`, `$pause`, `$stop`, `$loop`, `$volume`,

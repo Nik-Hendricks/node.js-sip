@@ -32,8 +32,15 @@ Queue tracks with `play.sh` ( talks to the bot's local control endpoint on `127.
 ./play.sh '$pause'             # pause/resume
 ./play.sh '$loop'              # repeat the current track
 ./play.sh '$stop'              # clear the queue
+./play.sh '$say hello everyone' # the bot speaks this in the voice channel
 ./play.sh '$state'             # music/connection/call state at a glance
 ```
+
+The bot also talks in the voice channel itself: when a new track starts it
+speaks "Now playing …" out loud (TTS), posts a rich embed with the title,
+link and album art in the server's first text channel, and shows
+"Listening to Now playing: …" as its status. `$say <text>` (chat command or
+`/say` slash command) makes it say anything on demand.
 
 Resolved audio is cached on disk (`~/cache/node-js-sip-music/`), so re-queueing a track is instant. The queue itself survives restarts. Typing `$play` in a text channel while you're sitting in a voice channel makes the bot join you — no phone call needed. After 10 minutes with no call and no music (`IDLE_LEAVE_MS`), the bot leaves the channel.
 
@@ -44,7 +51,13 @@ Install the resolvers once: `pip install yt-dlp spotdl` (plus `--break-system-pa
 ## Requirements
 
 - **Node.js 22.12 or newer.** `@discordjs/voice` requires it, although the library itself supports Node 18.
-- **A speech engine for the menus.** Windows and macOS already have one. On Linux, install `espeak-ng` (for example `sudo apt install espeak-ng`).
+- **A speech engine for the menus and voice-channel speech.** The bot uses
+  [edge-tts](https://github.com/rany2/edge-tts) neural voices when available
+  (`pip install edge-tts`) — human-like, no API key, needs network — and falls
+  back to espeak-ng offline. Pick a voice with `TTS_VOICE` in `.env`
+  (e.g. `en-US-AvaNeural` female, `en-US-AndrewNeural` male default,
+  `en-US-GuyNeural`, `en-US-AriaNeural`; see `edge-tts --list-voices`).
+  Windows and macOS use their built-in engines.
 - **A SIP account** that can receive calls, such as a number from a SIP provider.
 - **A Discord bot.** In the [Discord Developer Portal](https://discord.com/developers/applications), create an application, add a bot and copy its token. Invite it to your servers with the `bot` scope and the **View Channels**, **Connect** and **Speak** permissions. It needs no privileged intents.
 
@@ -90,7 +103,7 @@ SIP: registered as <your username>. Call that number to start.
 | `discord-bridge.js` | Joins the voice channel, sends the caller's audio into it, and mixes everyone speaking into one stream for the phone. |
 | `music.js` | The music queue: resolves Spotify/YouTube links to audio and streams it into the channel. |
 | `play.sh` | Shell client for the music queue (`$play <url>`, `$skip`, `$pause`, `$stop`, `$queue`). |
-| `tts.js` | Turns menu text into speech with the operating system's speech engine and caches each prompt after its first use. |
+| `tts.js` | Turns menu text into speech (neural edge-tts voices, espeak fallback) and caches each prompt after its first use. |
 
 Call audio is handled in `rtp.js` instead of `RTP.Session`, because the bridge needs live two-way audio and has to switch between menu prompts and the channel. `RTP.Session` plays a file on a loop.
 

@@ -9,13 +9,13 @@
 // $pause, $stop, $queue) or by POSTing to http://127.0.0.1:8102/cmd.
 import "dotenv/config";
 import http from "node:http";
-import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits, MessageFlags, GuildMember } from "discord.js";
+import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits, MessageFlags, GuildMember, EmbedBuilder, ActivityType } from "discord.js";
 import VOIP from "../../index.js";
 import SIP from "../../SIP/index.js";
 import { RtpStream } from "./rtp.js";
 import { DiscordBridge } from "./discord-bridge.js";
 import { MusicManager } from "./music.js";
-import { speak } from "./tts.js";
+import { speak, speak48k } from "./tts.js";
 
 const config = {
     username: process.env.SIP_USERNAME,
@@ -80,17 +80,20 @@ setInterval(() => {
     console.log("Idle: no call and no music, leaving voice channel");
     bridge.leave();
     music.detach();
+    setActivity(null);
 }, 60_000);
 
 // Announce new tracks and music actions to the phone while a call is bridged.
 music.on("track", (item) => {
     if (call?.screen === "bridge") say(`Now playing: ${item.title}.`);
+    announceTrack(item);
 });
 let lastPaused = false;
 setInterval(() => {
     if (music.paused !== lastPaused) {
         lastPaused = music.paused;
         if (call?.screen === "bridge") say(music.paused ? "Music paused." : "Music resumed.");
+        setActivity(music.paused && music.current ? `Paused: ${music.current.title}` : music.current ? `Now playing: ${music.current.title}` : null);
     }
 }, 500);
 
@@ -111,6 +114,96 @@ function joinableChannels(guild) {
         .sort((a, b) => a.rawPosition - b.rawPosition);
 }
 
+// ---------------------------------------------------------------- Voice-channel speech + presence
+
+// Speak text out to the voice channel everyone is in. The speech is mixed
+// into the single music stream (MusicManager.injectSpeech) - a second audio
+// player would fight the music player over the connection and one gets
+// dropped. VC_TTS=0 disables spoken announcements (debugging).
+async function sayVc(text) {
+    if (process.env.VC_TTS === "0") return false;
+    if (!bridge.connection) return false;
+    try {
+        const pcm = await speak48k(text);
+        music.injectSpeech(pcm);
+        return true;
+    } catch (err) {
+        console.warn(`VC speech failed: ${err.message}`);
+        return false;
+    }
+}
+
+// Bot status (the little "Playing/Listening …" line under its name).
+// NB: ClientUser#setPresence is not promise-returning in discord.js v14.
+function setActivity(name) {
+    if (!discord.user) return;
+    try {
+        discord.user.setPresence({ activities: name ? [{ name, type: ActivityType.Listening }] : [], status: "online" });
+    } catch (err) {
+        console.warn(`Presence update failed: ${err.message}`);
+    }
+}
+
+// A new track started: speak it in the channel, post a rich embed in the
+// server's text channel, and show it as the bot's status.
+async function announceTrack(item) {
+    const title = item.title || item.url;
+    setActivity(`Now playing: ${title}`);
+    if (bridge.connection) sayVc(`Now playing, ${title}.`);
+    postTrackEmbed(item);
+}
+
+// Thumbnail for a queued track: YouTube art for YT links, album art (via
+// Spotify's public oEmbed) for Spotify track links, null otherwise.
+const thumbCache = new Map();
+async function thumbFor(url) {
+    const yt = url.match(/[?&]v=([\w-]{11})/) || url.match(/youtu\.be\/([\w-]{11})/);
+    if (yt) return `https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg`;
+    if (/spotify\.com\/(track|episode)\//i.test(url)) {
+        if (thumbCache.has(url)) return thumbCache.get(url);
+        try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 5000);
+            const res = await fetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`, { signal: ctrl.signal });
+            clearTimeout(timer);
+            if (res.ok) {
+                const thumb = (await res.json())?.thumbnail_url || null;
+                thumbCache.set(url, thumb);
+                return thumb;
+            }
+        } catch {}
+        thumbCache.set(url, null);
+    }
+    return null;
+}
+
+// Post a rich embed for a track in the first text channel the bot can write
+// embeds to. Fire and forget: embeds are decoration, never worth failing over.
+async function postTrackEmbed(item) {
+    try {
+        const guild = bridge.connection?.guild;
+        if (!guild) return;
+        const channel = [...guild.channels.cache.values()]
+            .filter(
+                (c) =>
+                    c.type === ChannelType.GuildText &&
+                    c.permissionsFor(guild.members.me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])
+            )
+            .sort((a, b) => a.rawPosition - b.rawPosition)[0];
+        if (!channel) return;
+        const embed = new EmbedBuilder()
+            .setColor(0x5865f2)
+            .setTitle(item.title || "Track")
+            .setFooter({ text: `Queued in ${guild.name} · volume ${Math.round(music.volume * 100)}%${music.loop ? " · looping" : ""}` });
+        if (/^https?:\/\//i.test(item.url)) embed.setURL(item.url);
+        const thumb = await thumbFor(item.url);
+        if (thumb) embed.setThumbnail(thumb);
+        await channel.send({ embeds: [embed] });
+    } catch (err) {
+        console.warn(`Track embed failed: ${err.message}`);
+    }
+}
+
 // ---------------------------------------------------------------- Phone audio
 
 const rtp = new RtpStream({ port: config.rtpPort });
@@ -123,8 +216,8 @@ rtp.on("audio", (pcm) => {
 // ---------------------------------------------------------------- Commands
 
 // Shared command parser for the HTTP control endpoint and Discord messages:
-//   $play <url|search text>, $skip, $pause, $stop, $loop, $volume, $remove, $queue
-function runCommand(text) {
+//   $play <url|search text>, $skip, $pause, $stop, $loop, $volume, $remove, $queue, $say
+async function runCommand(text) {
     const raw = String(text || "").trim().replace(/^\$\s*/, "");
     const sp = raw.indexOf(" ");
     const name = (sp === -1 ? raw : raw.slice(0, sp)).toLowerCase();
@@ -143,6 +236,7 @@ function runCommand(text) {
             return "toggled pause";
         case "stop":
             music.stop();
+            setActivity(null);
             return "queue cleared";
         case "loop":
             return music.toggleLoop() ? "loop ON - the current track repeats" : "loop OFF";
@@ -159,16 +253,47 @@ function runCommand(text) {
         }
         case "queue":
             return music.queueList();
+        case "join": {
+            if (!rest) return "usage: $join <voice channel name or id>";
+            let ch = null;
+            for (const guild of discord.guilds.cache.values()) {
+                ch = [...guild.channels.cache.values()].find(
+                    (c) => c.type === ChannelType.GuildVoice && (c.name.toLowerCase() === rest.toLowerCase() || c.id === rest)
+                );
+                if (ch) break;
+            }
+            if (!ch) return `no voice channel named "${rest}"`;
+            await autoJoin(ch);
+            return `joining #${ch.name}`;
+        }
+        case "say":
+            if (!rest) return "usage: $say <text>";
+            if (!bridge.connection) return "the bot is not in a voice channel";
+            await sayVc(rest);
+            return `said: "${rest}"`;
         case "state":
             return [
-                `music:    ${music.paused ? "PAUSED" : music.current ? "playing" : "idle"}`,
-                `discord:  ${bridge.connection ? "connected" : "not connected"}`,
+                `music:    ${music.paused ? "PAUSED" : music.current ? "playing" : music.active ? `idle (${music.queue.length} queued)` : "idle (not attached)"}`,
+                `speech:   ${((music.speechInjected || 0) / 192000).toFixed(1)}s injected, ${music.speech.length} pending`,
+                `attached: ${music.active}`,
+                `pumped:   ${((music.pumpedBytes || 0) / 192000).toFixed(1)}s of audio sent`,
+                `out buf:  ${music.out._readableState?.length ?? "?"} bytes buffered (${music.out._readableState?.length > 100000 ? "NOT BEING CONSUMED" : "being consumed"})`,
+                `music player: ${bridge.musicPlayer ? bridge.musicPlayer.state?.status || "?" : "MISSING"}, conn: ${bridge.connection?.state?.status || "-"}`,
+                `discord:  ${bridge.connection ? `connected to #${voiceChannelName()}` : "not connected"}`,
+                `listeners: ${(() => {
+                    try {
+                        const c = discord.channels.cache.get(bridge.channelId);
+                        return c ? c.members.filter((m) => !m.user.bot).size : 0;
+                    } catch {
+                        return 0;
+                    }
+                })()} humans in the bot's channel`,
                 `call:     ${call ? `${call.screen} (screen)` : "none"}`,
                 `volume:   ${Math.round(music.volume * 100)}%`,
                 `loop:     ${music.loop ? "ON" : "off"}`,
             ].join("\n");
         default:
-            return "commands: $play <url|search>, $skip, $pause, $stop, $loop, $volume <0-200>, $remove <n>, $queue, $state";
+            return "commands: $play <url|search>, $skip, $pause, $stop, $loop, $volume <0-200>, $remove <n>, $queue, $say <text>, $join <channel>, $state";
     }
 }
 
@@ -179,27 +304,42 @@ discord.on(Events.MessageCreate, async (msg) => {
     const text = msg.content.trim();
     if (!text.startsWith("$")) return;
     try {
-        // Auto-join: $play from chat while you're sitting in a voice channel
-        // brings the bot to you - no phone call needed.
-        if (/^\$?\s*play\b/i.test(text) && !bridge.connection) {
+        // Auto-join: $play or $say from chat while you're sitting in a voice
+        // channel brings the bot to you - no phone call needed. It also MOVES
+        // to your channel if you switched voice channels since it last joined.
+        if (/^\$?\s*(play|say)\b/i.test(text)) {
             const vc = msg.member?.voice?.channel;
             if (vc) await autoJoin(vc);
         }
-        await msg.reply(runCommand(text));
+        await msg.reply(await runCommand(text));
     } catch (err) {
         console.error("Discord command reply failed:", err.message);
     }
 });
 
-// Bring the bot to a voice channel the user is sitting in.
+// Bring the bot to a voice channel the user is sitting in. If the bot is
+// already connected to a DIFFERENT channel, follow the user there - staying
+// in the old channel is how "I queued music and heard nothing" happens.
 async function autoJoin(vc) {
-    if (bridge.connection) return;
+    if (!vc) return;
+    if (bridge.connection) {
+        if (bridge.channelId === vc.id) return;
+        console.log(`Following user: moving from #${voiceChannelName()} to #${vc.name}`);
+    }
     try {
         await bridge.join(vc, { musicStream: music.out });
         music.attach();
         console.log(`Auto-joined ${vc.name} for music`);
     } catch (err) {
         console.error(`Auto-join failed: ${err.message}`);
+    }
+}
+
+function voiceChannelName() {
+    try {
+        return discord.channels.cache.get(bridge.channelId)?.name || "?";
+    } catch {
+        return "?";
     }
 }
 
@@ -217,6 +357,7 @@ const SLASH_COMMANDS = [
     { name: "volume", description: "Set music volume", options: [{ name: "percent", description: "0-200", type: 4, required: true }] },
     { name: "remove", description: "Remove a queued track by position", options: [{ name: "position", description: "queue position from /queue", type: 4, required: true }] },
     { name: "queue", description: "Show the queue" },
+    { name: "say", description: "Have the bot speak this text in the voice channel", options: [{ name: "text", description: "What the bot says", type: 3, required: true }] },
 ];
 
 discord.once(Events.ClientReady, async (client) => {
@@ -238,16 +379,17 @@ discord.on(Events.InteractionCreate, async (interaction) => {
     if (name === "play") text = `$play ${interaction.options.getString("query", true)}`;
     else if (name === "volume") text = `$volume ${interaction.options.getInteger("percent", true)}`;
     else if (name === "remove") text = `$remove ${interaction.options.getInteger("position", true)}`;
+    else if (name === "say") text = `$say ${interaction.options.getString("text", true)}`;
     else text = `$${name}`;
 
-    // /play also auto-joins the caller's voice channel, like the $ command.
-    if (name === "play" && !bridge.connection) {
+    // /play and /say also auto-join the caller's voice channel, like the $ commands.
+    if ((name === "play" || name === "say") && !bridge.connection) {
         const vc = interaction.member instanceof GuildMember ? interaction.member.voice?.channel : null;
         if (vc) await autoJoin(vc);
     }
 
     try {
-        await interaction.reply({ content: runCommand(text), flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: await runCommand(text), flags: MessageFlags.Ephemeral });
     } catch (err) {
         console.error(`Slash command /${name} reply failed:`, err.message);
     }
@@ -257,12 +399,12 @@ discord.on(Events.InteractionCreate, async (interaction) => {
 
 // Local-only control endpoint: POST $play <url> | $skip | $pause | $stop | $loop | $queue
 // to http://127.0.0.1:8102/cmd (see play.sh).
-const control = http.createServer((req, res) => {
+const control = http.createServer(async (req, res) => {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
         res.setHeader("content-type", "text/plain");
-        res.end(runCommand(body) + "\n");
+        res.end((await runCommand(body)) + "\n");
     });
 });
 control.listen(Number(process.env.MUSIC_CONTROL_PORT || 8102), "127.0.0.1", () => {

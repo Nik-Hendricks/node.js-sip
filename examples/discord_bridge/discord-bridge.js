@@ -91,6 +91,11 @@ export class DiscordBridge {
         this.lastSample = 0;
     }
 
+// Speak a 48 kHz stereo s16le buffer out to the voice channel. Speech is
+// mixed into the single music stream by MusicManager.injectSpeech (a second
+// audio player would fight the music player over the connection's send stream
+// and one of them gets dropped), so this method is gone on purpose.
+
     async join(channel, { musicStream } = {}) {
         this.leave();
         const connection = joinVoiceChannel({
@@ -127,19 +132,27 @@ export class DiscordBridge {
         }
 
         // Caller -> Discord: raw 48 kHz stereo PCM, encoded to Opus by the library.
+        // maxMissedFrames: Infinity - the default (5) makes the player stop ITSELF
+        // permanently if the stream is empty for ~100ms of consecutive polls
+        // (event-loop hiccups, empty queue). These are live realtime streams:
+        // missing frames should be silence glitches, never a death sentence.
         this.phoneStream = new Readable({ read() {} });
         this.lastSample = 0;
-        this.player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+        this.player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity } });
         this.player.on("error", (err) => console.error("Discord audio player error:", err.message));
         this.player.play(createAudioResource(this.phoneStream, { inputType: StreamType.Raw }));
         connection.subscribe(this.player);
 
         // Music: 48 kHz stereo s16le from MusicManager, same encoding path.
         if (musicStream) {
-            this.musicPlayer = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+            this.musicPlayer = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity } });
             this.musicPlayer.on("error", (err) => console.error("Music player error:", err.message));
+            for (const s of ["buffering", "playing", "idle", "closed", "finish", "start"]) {
+                this.musicPlayer.on(s, () => console.log(`music player -> ${s}`));
+            }
             this.musicPlayer.play(createAudioResource(musicStream, { inputType: StreamType.Raw }));
             connection.subscribe(this.musicPlayer);
+            console.log(`Music player subscribed in ${connection.state.status}`);
         }
 
         // Discord -> caller: decode each speaker as they start talking.

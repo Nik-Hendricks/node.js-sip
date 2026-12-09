@@ -123,6 +123,19 @@ export class MusicManager extends EventEmitter {
         this.proc = null; // ffmpeg child for the current track
         this.clock = null;
         this.out = new Readable({ highWaterMark: FRAME_BYTES * 8, read() {} });
+        // Spoken announcements (TTS) are mixed INTO the music frames here, not
+        // played through a second audio player: @discordjs/voice does not mix
+        // multiple subscribed players - they fight over the connection's send
+        // stream and one gets silently dropped. One stream = everything audible.
+        this.speech = []; // queued 48 kHz stereo s16le Buffers to mix in
+        this.speechPos = 0; // byte offset into this.speech[0]
+    }
+
+    // Queue a 48 kHz stereo s16le buffer to be spoken over the music (ducked).
+    injectSpeech(buffer) {
+        if (!buffer?.length) return;
+        this.speech.push(buffer);
+        this.speechInjected = (this.speechInjected || 0) + buffer.length;
     }
 
     isActive() {
@@ -169,6 +182,9 @@ export class MusicManager extends EventEmitter {
     attach() {
         if (this.active) return;
         this.active = true;
+        // The realtime clock runs for the whole attachment, not just while a
+        // track plays: spoken announcements need a pump even with an empty queue.
+        this.clock = setInterval(() => this.#pump(), 20);
         this.#advance();
     }
 
@@ -177,9 +193,15 @@ export class MusicManager extends EventEmitter {
     detach() {
         if (!this.active) return;
         this.active = false;
+        if (this.clock) {
+            clearInterval(this.clock);
+            this.clock = null;
+        }
         this.#killProc();
         this.current = null;
         this.paused = false;
+        this.speech.length = 0;
+        this.speechPos = 0;
     }
 
     // Resolve a URL (or search query) and put it in the queue. A value that
@@ -189,6 +211,11 @@ export class MusicManager extends EventEmitter {
     async enqueue(url) {
         const item = { id: nextId++, url, title: "", file: null, state: "resolving", error: null, cached: false };
         this.queue.push(item);
+        // Queuing while paused means "play this" - resume, like every music bot.
+        if (this.paused) {
+            this.paused = false;
+            console.log("Queue add while paused - resuming playback");
+        }
         this.emit("queue");
         try {
             // Persistent cache hit: same track queued before -> instant.
@@ -492,8 +519,12 @@ export class MusicManager extends EventEmitter {
             const dir = fs.mkdtempSync(path.join(this.cacheDir, "yt-"));
             const template = path.join(dir, "%(playlist_index|0)03d - %(title).80s [%(id)s].%(ext)s");
             const args = ["-f", "bestaudio/best", "--no-playlist", "--no-progress", "-o", template, url];
-            // Playlist links: drop --no-playlist so every track gets queued.
-            if (/\/playlist\?[?&]?list=|[?&]list=/.test(url)) args.splice(1, 1);
+            // Only real playlist links download every track. A watch/video URL
+            // that happens to carry a ?list= radio parameter is still a single
+            // video - keeping --no-playlist there avoids grabbing a 400-track
+            // radio dump and starving the queue.
+            const isPlaylist = /spotify\.com\/playlist\/|music\.youtube\.com\/playlist\/|\/playlist\//i.test(url);
+            if (isPlaylist) args.splice(1, 1);
             return run("yt-dlp", args).then(() => this.#collect(dir));
         });
     }
@@ -537,7 +568,9 @@ export class MusicManager extends EventEmitter {
     #spawn(item) {
         const proc = spawn(
             "ffmpeg",
-            ["-hide_banner", "-loglevel", "error", "-i", item.file, "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"],
+            // loudnorm brings quiet YouTube rips (-20dB-ish) up to a consistent
+            // level so music is never inaudible next to full-scale TTS voices.
+            ["-hide_banner", "-loglevel", "error", "-i", item.file, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"],
             { stdio: ["ignore", "pipe", "pipe"] }
         );
         this.proc = proc;
@@ -549,10 +582,14 @@ export class MusicManager extends EventEmitter {
             }
         });
         const finish = () => {
-            if (this.proc !== proc) return;
+            // Advance when THIS proc dies - whether it ended naturally (this.proc
+            // is still it) or was killed by skip()/stop() (this.proc already nulled).
+            // Only bail if a NEWER proc has taken over, so error+close double-fires
+            // can't advance the queue twice.
+            if (this.proc !== proc && this.proc !== null) return;
             this.proc = null;
-            clearInterval(this.clock);
-            this.clock = null;
+            // NOTE: no clock teardown here - the realtime clock is owned by
+            // attach()/detach() and must keep pumping (speech, silence frames).
             this.current = null;
             if (this.loop) {
                 // Loop mode: put the track back and start it over from the
@@ -576,29 +613,51 @@ export class MusicManager extends EventEmitter {
             finish();
         });
         proc.on("close", finish);
-        proc.stdout.on("readable", () => this.#pump());
-        // Realtime clock: read only one 20 ms frame per 20 ms so ffmpeg blocks
-        // on its pipe instead of racing ahead and buffering whole tracks.
-        this.clock = setInterval(() => this.#pump(), 20);
     }
 
+    // One realtime 20 ms frame: music (or silence) with any queued speech mixed
+    // in on top, ducked while the bot is talking. This is the ONLY audio path
+    // into the Discord player.
     #pump() {
-        if (!this.active || !this.proc) return;
-        if (this.paused) {
-            // Push silence to keep the Discord player healthy; stalling the stream
-            // entirely can cause the voice connection to drop or time out.
-            this.out.push(SILENCE_FRAME);
-            return;
+        if (!this.active) return;
+        let frame = SILENCE_FRAME;
+        if (this.proc && !this.paused) {
+            const chunk = this.proc.stdout.read(FRAME_BYTES);
+            if (chunk && chunk.length) {
+                frame = chunk.length === FRAME_BYTES ? chunk : Buffer.concat([chunk, SILENCE_FRAME.subarray(chunk.length)]);
+                this.pumpedBytes = (this.pumpedBytes || 0) + chunk.length;
+            }
         }
-        let budget = FRAME_BYTES;
-        while (budget > 0) {
-            let chunk = this.proc.stdout.read(Math.min(budget, 64 * 1024));
-            if (!chunk || chunk.length === 0) break;
-            if (this.volume !== 1) chunk = applyVolume(chunk, this.volume);
-            this.out.push(chunk);
-            this.pumpedBytes = (this.pumpedBytes || 0) + chunk.length;
-            budget -= chunk.length;
+        if (this.volume !== 1) frame = applyVolume(frame, this.volume);
+        if (this.speech.length) frame = this.#mixSpeech(frame);
+        this.out.push(frame);
+    }
+
+    // Add queued speech samples on top of one music frame (clamp to int16).
+    #mixSpeech(frame) {
+        const out = Buffer.allocUnsafe(FRAME_BYTES);
+        let o = 0;
+        while (o < FRAME_BYTES && this.speech.length) {
+            const cur = this.speech[0];
+            const n = Math.min(FRAME_BYTES - o, cur.length - this.speechPos);
+            for (let i = 0; i < n; i += 2) {
+                const m = frame.readInt16LE(o + i);
+                const s = cur.readInt16LE(this.speechPos + i);
+                out.writeInt16LE(Math.max(-32768, Math.min(32767, m + s)), o + i);
+            }
+            o += n;
+            this.speechPos += n;
+            if (this.speechPos >= cur.length) {
+                this.speech.shift();
+                this.speechPos = 0;
+            }
         }
+        // Anything left over is plain music.
+        while (o < FRAME_BYTES) {
+            out.writeInt16LE(frame.readInt16LE(o), o);
+            o += 2;
+        }
+        return out;
     }
 
     #killProc() {
@@ -609,9 +668,7 @@ export class MusicManager extends EventEmitter {
                 proc.kill("SIGKILL");
             } catch {}
         }
-        if (this.clock) {
-            clearInterval(this.clock);
-            this.clock = null;
-        }
+        // NOTE: the realtime clock is owned by attach()/detach(), not here -
+        // skip/stop must not stop the pump (speech + silence frames still flow).
     }
 }

@@ -1,9 +1,12 @@
-// Text-to-speech for IVR prompts, using the speech engine the OS already has:
-//   Windows  built-in System.Speech
-//   macOS    say
-//   Linux    espeak-ng or espeak
-// Returns 8 kHz G.711 uLaw audio, ready to send to the phone.
-import { execFile } from "node:child_process";
+// Text-to-speech for IVR prompts and voice-channel announcements.
+// Backends, best first:
+//   edge-tts (neural, needs network)  TTS_ENGINE=edge | auto
+//   espeak-ng / espeak (offline robot) TTS_ENGINE=espeak
+//   Windows System.Speech / macOS say are used on those platforms.
+// TTS_VOICE picks the voice, e.g. en-US-AndrewNeural (male, warm),
+// en-US-AvaNeural (female, friendly), en-US-GuyNeural, en-US-AriaNeural.
+// Returns 8 kHz G.711 uLaw audio for the phone; speak48k() for Discord.
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,15 +27,49 @@ const WINDOWS_SCRIPT = [
 ].join("; ");
 
 const cache = new Map();
+const cache48 = new Map();
 let counter = 0;
 
+// TTS backend selection
+const ENGINE = (process.env.TTS_ENGINE || "auto").toLowerCase();
+const VOICE = process.env.TTS_VOICE || "en-US-AndrewNeural";
+let edgeAvailable = null;
+function haveEdge() {
+    if (edgeAvailable === null) {
+        try {
+            edgeAvailable = spawnSync("edge-tts", ["--version"], { windowsHide: true }).status === 0;
+        } catch {
+            edgeAvailable = false;
+        }
+        console.log(`TTS: engine=${ENGINE === "auto" ? (edgeAvailable ? "edge-tts (neural)" : "espeak-ng") : ENGINE}, voice=${VOICE}`);
+    }
+    return edgeAvailable;
+}
+
+// 8 kHz G.711 uLaw for the phone line.
 export function speak(text) {
     if (!cache.has(text)) {
-        const audio = synthesize(text);
+        const audio = synthesize8k(text).then(toUlaw);
         audio.catch(() => cache.delete(text));
         cache.set(text, audio);
     }
     return cache.get(text);
+}
+
+// 48 kHz stereo s16le Buffer for Discord voice playback.
+export function speak48k(text) {
+    if (!cache48.has(text)) {
+        const audio = synthesize8k(text).then(to48kStereo);
+        audio.catch(() => cache48.delete(text));
+        cache48.set(text, audio);
+    }
+    return cache48.get(text);
+}
+
+function toUlaw(pcm8k) {
+    const ulaw = Buffer.alloc(pcm8k.length);
+    for (let i = 0; i < pcm8k.length; i++) ulaw[i] = G711.linear2ulaw(pcm8k[i]);
+    return ulaw;
 }
 
 function run(command, args, env) {
@@ -48,6 +85,14 @@ async function writeSpeech(text, file) {
     if (process.platform === "darwin") {
         return run("say", ["-o", file, "--file-format=WAVE", `--data-format=LEI16@${RATE}`, text]);
     }
+    // Linux: prefer neural edge-tts voices when available/enabled.
+    if (ENGINE !== "espeak" && (ENGINE === "edge" || ENGINE === "auto") && haveEdge()) {
+        try {
+            return await writeSpeechEdge(text, file);
+        } catch (err) {
+            console.warn(`edge-tts failed (${err.message.slice(0, 120)}); falling back to espeak-ng`);
+        }
+    }
     try {
         await run("espeak-ng", ["-w", file, text]);
     } catch (err) {
@@ -59,16 +104,22 @@ async function writeSpeech(text, file) {
     }
 }
 
-async function synthesize(text) {
+// Neural speech via Microsoft's edge-tts: synthesize to mp3, then decode to
+// 16-bit PCM WAV (24 kHz mono) that parseWav() can read like any other WAV.
+async function writeSpeechEdge(text, file) {
+    const mp3 = `${file}.mp3`;
+    await run("edge-tts", ["--voice", VOICE, "--text", text, "--write-media", mp3]);
+    await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", mp3, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", file]);
+    await fs.unlink(mp3).catch(() => {});
+}
+
+// Synthesize text and return it as 8 kHz mono Int16 samples.
+async function synthesize8k(text) {
     const file = path.join(os.tmpdir(), `sip-tts-${process.pid}-${counter++}.wav`);
     await writeSpeech(text, file);
     const wav = await fs.readFile(file);
     await fs.unlink(file).catch(() => {});
-
-    const pcm = toMono8k(parseWav(wav));
-    const ulaw = Buffer.alloc(pcm.length);
-    for (let i = 0; i < pcm.length; i++) ulaw[i] = G711.linear2ulaw(pcm[i]);
-    return ulaw;
+    return toMono8k(parseWav(wav));
 }
 
 // Read a 16-bit PCM WAV file: sample rate, channel count and samples.
@@ -92,6 +143,22 @@ function parseWav(buf) {
         offset = body + size + (size & 1);
     }
     throw new Error("Speech engine produced an unreadable WAV file");
+}
+
+// 8 kHz mono -> 48 kHz stereo s16le Buffer (linear interpolation, duplicated
+// channels) for the Discord voice player.
+function to48kStereo(pcm8k) {
+    const out = new Int16Array((pcm8k.length * 48000) / RATE);
+    const step = 8000 / 48000;
+    for (let i = 0; i < out.length; i++) {
+        const pos = i * step;
+        const j = Math.floor(pos);
+        const next = pcm8k[Math.min(j + 1, pcm8k.length - 1)];
+        const v = Math.round(pcm8k[j] + (next - pcm8k[j]) * (pos - j));
+        out[i * 2] = v;
+        out[i * 2 + 1] = v;
+    }
+    return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }
 
 // Mix down to mono and resample to 8 kHz (linear interpolation).
