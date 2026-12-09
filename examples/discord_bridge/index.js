@@ -66,6 +66,9 @@ let musicOnDisconnect = null; // set while a call is being bridged
 music.on("queue", () => music.saveState());
 process.on("exit", () => music.saveState());
 music.restoreState();
+// Diagnostic: who destroys the music stream? (Premature close hunting)
+music.out.on("error", (err) => console.error("music.out ERROR:\n" + (err.stack || err.message)));
+music.out.on("close", () => console.log("music.out CLOSED"));
 
 // Idle leave: if the bot is in a voice channel with no call and no music for
 // IDLE_LEAVE_MS (default 10 min), leave the channel.
@@ -77,6 +80,13 @@ music.on("queue", bumpActivity);
 setInterval(() => {
     if (!bridge.connection || call) return;
     if (Date.now() - lastMusicActivity < IDLE_LEAVE_MS) return;
+    // Humans sitting in the channel? Stay - abandoning an audience is hostile
+    // and reads as "the music broke".
+    try {
+        const c = discord.channels.cache.get(bridge.channelId);
+        const humans = c ? c.members.filter((m) => !m.user.bot).size : 0;
+        if (humans > 0) return;
+    } catch {}
     console.log("Idle: no call and no music, leaving voice channel");
     bridge.leave();
     music.detach();
@@ -102,7 +112,24 @@ const bridge = new DiscordBridge({
         if (call?.screen === "bridge") canGoBack() ? goBack() : hangup();
         else musicOnDisconnect?.();
     },
+    onMusicPlayerError: scheduleMusicRecovery,
 });
+
+// Self-heal: if the music player dies (stream error), rebuild it. Debounced -
+// one teardown can produce several error events.
+let recovering = false;
+function scheduleMusicRecovery() {
+    if (recovering || !bridge.connection) return;
+    recovering = true;
+    setTimeout(() => {
+        recovering = false;
+        if (!bridge.connection) return;
+        console.log("Music recovery: reviving stream + player");
+        music.reviveStream();
+        bridge.revive(music.out);
+        music.attach();
+    }, 500);
+}
 
 // Voice channels the bot can see, join and speak in.
 function joinableChannels(guild) {
@@ -266,6 +293,10 @@ async function runCommand(text) {
             await autoJoin(ch);
             return `joining #${ch.name}`;
         }
+        case "recover":
+            // Debug: force the music self-heal path.
+            scheduleMusicRecovery();
+            return "recovery scheduled";
         case "say":
             if (!rest) return "usage: $say <text>";
             if (!bridge.connection) return "the bot is not in a voice channel";

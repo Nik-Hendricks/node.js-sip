@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- Discord bridge: resilient music playback. The `@discordjs/voice` player can
+  die on stream errors ("Premature close" - a destroyed audio resource takes
+  its upstream stream with it); the bridge now self-heals: player errors are
+  caught and the stream + player are rebuilt automatically (`$recover` forces
+  a test). The idle-leave no longer abandons the channel while humans are
+  still sitting in it.
 - Discord bridge: the music player no longer kills itself. `@discordjs/voice`
   defaults to `maxMissedFrames: 5` - five empty 20ms polls in a row and the
   player calls `stop()` on itself permanently (this was the intermittent

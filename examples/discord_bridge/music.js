@@ -138,6 +138,18 @@ export class MusicManager extends EventEmitter {
         this.speechInjected = (this.speechInjected || 0) + buffer.length;
     }
 
+    // The output stream can get torn down externally (a destroyed audio resource
+    // takes its upstream input with it). Recreate it if that happens, so the
+    // pump and any new resource have something healthy to push into.
+    reviveStream() {
+        if (!this.out.destroyed) return false;
+        this.out = new Readable({ highWaterMark: FRAME_BYTES * 8, read() {} });
+        this.out.on("error", (err) => console.error("music.out ERROR:\n" + (err.stack || err.message)));
+        this.out.on("close", () => console.log("music.out CLOSED"));
+        console.log("Music stream had been destroyed - replaced with a fresh one");
+        return true;
+    }
+
     isActive() {
         return !!(this.current || this.queue.length);
     }

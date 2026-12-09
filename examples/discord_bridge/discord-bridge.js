@@ -80,8 +80,9 @@ function downsample(pcm) {
 }
 
 export class DiscordBridge {
-    constructor({ onDisconnect } = {}) {
+    constructor({ onDisconnect, onMusicPlayerError } = {}) {
         this.onDisconnect = onDisconnect;
+        this.onMusicPlayerError = onMusicPlayerError;
         this.connection = null;
         this.channelId = null;
         this.player = null;
@@ -89,15 +90,45 @@ export class DiscordBridge {
         this.phoneStream = null;
         this.speakers = new Map();
         this.lastSample = 0;
+        this.#musicStream = null;
     }
+
+    #musicStream = null;
 
 // Speak a 48 kHz stereo s16le buffer out to the voice channel. Speech is
 // mixed into the single music stream by MusicManager.injectSpeech (a second
 // audio player would fight the music player over the connection's send stream
 // and one of them gets dropped), so this method is gone on purpose.
 
+    // (Re)create the music player around a stream and subscribe it. Called on
+    // join and by revive() when the player or its stream dies.
+    #createMusicPlayer() {
+        if (!this.connection) return;
+        this.musicPlayer?.stop(true);
+        this.musicPlayer = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity } });
+        this.musicPlayer.on("error", (err) => {
+            console.error("Music player error:", err.message);
+            this.onMusicPlayerError?.();
+        });
+        for (const s of ["buffering", "playing", "idle", "closed", "finish", "start"]) {
+            this.musicPlayer.on(s, () => console.log(`music player -> ${s}`));
+        }
+        this.musicPlayer.play(createAudioResource(this.#musicStream, { inputType: StreamType.Raw }));
+        this.connection.subscribe(this.musicPlayer);
+    }
+
+    // Self-heal: the music player died (stream error). Rebuild the player,
+    // optionally around a fresh stream, and resubscribe.
+    revive(stream) {
+        if (!this.connection) return;
+        console.log("Reviving music player after error...");
+        if (stream) this.#musicStream = stream;
+        this.#createMusicPlayer();
+    }
+
     async join(channel, { musicStream } = {}) {
         this.leave();
+        this.#musicStream = musicStream || null;
         const connection = joinVoiceChannel({
             channelId: channel.id,
             guildId: channel.guild.id,
@@ -145,13 +176,7 @@ export class DiscordBridge {
 
         // Music: 48 kHz stereo s16le from MusicManager, same encoding path.
         if (musicStream) {
-            this.musicPlayer = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity } });
-            this.musicPlayer.on("error", (err) => console.error("Music player error:", err.message));
-            for (const s of ["buffering", "playing", "idle", "closed", "finish", "start"]) {
-                this.musicPlayer.on(s, () => console.log(`music player -> ${s}`));
-            }
-            this.musicPlayer.play(createAudioResource(musicStream, { inputType: StreamType.Raw }));
-            connection.subscribe(this.musicPlayer);
+            this.#createMusicPlayer();
             console.log(`Music player subscribed in ${connection.state.status}`);
         }
 
@@ -223,6 +248,7 @@ export class DiscordBridge {
 
     leave() {
         this.speakers.clear();
+        this.#musicStream = null;
         this.player?.stop(true);
         this.musicPlayer?.stop(true);
         this.phoneStream?.push(null);
